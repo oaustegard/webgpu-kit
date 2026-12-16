@@ -32,6 +32,14 @@ const only = args;
 // Float32Arrays per engine. Inputs must be deterministic. Weights not in git are listed in `fetch`: the
 // script downloads each URL once into a cache (EXPERIMENTS_AB_CACHE, default /tmp/engine-ab-cache) with
 // curl, which goes through the container's proxy, and the case reads it as path "__cache/<name>".
+// LFM3's weights are fifteen parts on R2, listed in its manifest.
+function lfm3Parts() {
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(REPO, "lfm-wgsl/web/manifest3.json"), "utf8"));
+    return Object.fromEntries(m.parts.map((p, k) => ["lfm3-gq4-" + k, p.url]));
+  } catch { return {}; }
+}
+
 const CASES = {
   "browser-decider": { tol: 0, dirs: ["browser-decider/web", "_lib/wgsl"], src: `async ({ device, load, bytes, json }, which) => {
     const { DeciderEngine } = await load("browser-decider/web/engine.js", which);
@@ -104,6 +112,32 @@ const CASES = {
       out.push(await e.embed(fx.docs.slice(0, 4)));
       e.destroy();
     }
+    return out;
+  }` },
+  // Decoders: prefill a chat prompt, then decode steps fed the reference's greedy tokens (lfm-wgsl/test/fixture*.json);
+  // the outputs are the logits at every step.
+  "lfm-350m": { tol: 0, dirs: ["lfm-wgsl/web", "lfm-wgsl/test", "_lib/wgsl"],
+    fetch: { "lfm25-350m-q4.onnx_data": "https://huggingface.co/onnx-community/LFM2.5-350M-ONNX/resolve/main/onnx/model_q4.onnx_data" },
+    src: `async ({ device, load, json }, which) => {
+    const { LfmEngine } = await load("lfm-wgsl/web/lfm.js", which);
+    const m = await json("lfm-wgsl/web/manifest.json"), fx = await json("lfm-wgsl/test/fixture.json");
+    const e = await LfmEngine.create(device, m, "/__cache/lfm25-350m-q4.onnx_data");
+    e.reset();
+    const out = [new Float32Array(await e.forward(fx.ids))];
+    for (const t of fx.greedy.slice(0, 6)) out.push(new Float32Array(await e.forward([t])));
+    e.destroy();
+    return out;
+  }` },
+  "lfm3-1.7b": { tol: 0, dirs: ["lfm-wgsl/web", "lfm-wgsl/test", "_lib/wgsl"], fetch: lfm3Parts(),
+    src: `async ({ device, load, json }, which) => {
+    const { Lfm3Engine, partsSource } = await load("lfm-wgsl/web/lfm3.js", which);
+    const m = await json("lfm-wgsl/web/manifest3.json"), fx = await json("lfm-wgsl/test/fixture3.json");
+    const parts = m.parts.map((p, k) => ({ ...p, url: "/__cache/lfm3-gq4-" + k }));
+    const e = await Lfm3Engine.create(device, m, null, { source: partsSource(parts) });
+    e.reset();
+    const out = [new Float32Array(await e.forward(fx.ids))];
+    for (const t of fx.greedy.slice(0, 4)) out.push(new Float32Array(await e.forward([t])));
+    e.destroy();
     return out;
   }` },
   // Trainers: one forward/backward and one AdamW step on a seeded batch; outputs are loss, every
@@ -183,7 +217,7 @@ for (const n of names) {
   const r = await page.evaluate(async ([src]) => {
     const adapter = await navigator.gpu.requestAdapter();
     const L = adapter.limits;
-    const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: L.maxStorageBufferBindingSize, maxBufferSize: L.maxBufferSize } });
+    const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: L.maxStorageBufferBindingSize, maxBufferSize: L.maxBufferSize, maxComputeWorkgroupStorageSize: L.maxComputeWorkgroupStorageSize } });
     const errs = [];
     device.addEventListener("uncapturederror", (e) => errs.push(e.error.message));
     const ctx = {

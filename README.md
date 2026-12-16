@@ -80,7 +80,8 @@ Why this is the default:
 - **A page directory is self-contained.** Copying it to another site takes the library with it, with no
   import rewriting (the 2026 `vendor.py` rewrote imports to flat `wgsl-*.js` names for exactly this).
 - **The cost is small and checked.** 99 KB per page at most, and drift is caught by the lock, not by
-  discipline: `--check` here, and the experiment repos run it in their own checks.
+  discipline: `--check` here, and oaustegard/experiment27's `tools/check.py` runs the same check on every
+  experiment.
 
 **Alternative: import from jsDelivr at a tag**, for a sketch, a gist, a gpu-bridge job, or any page that
 lives outside a repo:
@@ -129,7 +130,16 @@ the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (appl
 `tests/engine_ab.mjs --repo <checkout> [--ref HEAD] [case ...]` compares whole engines: an engine at a git
 ref against the working tree of the repo that holds it, same weights and inputs, max |diff|. It is how an
 engine is moved onto a new release: vendor the new tag, run it with `--ref HEAD`, expect 0 when no shader
-it uses changed. Its cases name engines in oaustegard/experiments.
+it uses changed. Its cases name engines in oaustegard/experiments: browser-decider, adapter-library,
+ettin-native, eg2-cut, moedern-1.5M, lfm-350m, lfm3-1.7b and the two trainers. Moving the first six engines
+from `_lib/wgsl` to v0.1.0 (experiments 7bb3cdae) gave max |diff| 0 on all seven inference cases.
+
+## Who uses it
+
+In oaustegard/experiments (2026), eg2-wgsl-engine, ettin-native, browser-decider, adapter-library,
+moederncolbert-bench and lfm-wgsl vendor v0.1.0 in their `web/webgpu-kit/`. The repo's other WGSL code still
+imports its frozen `_lib/wgsl/` copy (byte-identical to v0.1.0); its README lists which. In
+oaustegard/experiment27, every experiment vendors a release (`CLAUDE.md` there).
 
 ## Versions
 
