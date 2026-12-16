@@ -15,18 +15,21 @@ reference, run headless on every push. MIT licensed.
 
 | File | What |
 |---|---|
-|---|---|
 | `runtime.js` | `SeqEngine` base class: uniform layout (`HEADER`), weight readers (`BYTE`), shader compilation, one static uniform and bind group per dispatch, packed variable-length batches, whole-file upload with binding windows, aligned per-tensor upload, `embed` / `embedTo` / `probe` / `destroy` |
-| `kernels.js` | block templates and their recording helpers: `matmul` (weight formats q4 MatMulNBits, int8 per column, f32, each a WGSL snippet for one k-block inside a common loop and epilogue: alpha, column scale, bias, GELU, accumulate), `norm` (RMS or LayerNorm, residual before or after, layer scalar), `attention` (grouped-query, sliding window, separate or fused qkv, head dim up to 512), `pool`, `l2`, `attentionLong` and `gather` (sequences to 1,024 tokens), `embed` (t4 / t3 token tables), `ropeTable` and `rope`, `gated` (gelu, gelu_tanh, silu); the MoE ops `route` (top-2 of up to 8 experts into per-expert row lists), `expertMatmul` (grouped f32 matmul over the routed rows, 64 x 64 tiled or 8-row), `matmulTiled` (the same tiled kernel over all tokens), `combine` (gate-weighted sum into the residual) and `l2tok` |
+| `kernels.js` | block templates and their recording helpers: `matmul` (weight formats q4 MatMulNBits, int8 per column, f32, each a WGSL snippet for one k-block inside a common loop and epilogue: a scalar multiplier `alpha`, column scale, bias, GELU, accumulate), `norm` (RMS or LayerNorm, residual before or after, layer scalar), `attention` (grouped-query, sliding window, separate or fused qkv, head dim up to 512), `pool`, `l2`, `attentionLong` and `gather` (sequences to 1,024 tokens), `embed` (token tables stored as t4, 4-bit, or t3, 3-bit, each with an fp16 scale per 32 values), `ropeTable` and `rope`, `gated` (gelu, gelu_tanh, silu); the MoE ops `route` (top-2 of up to 8 experts into per-expert row lists), `expertMatmul` (grouped f32 matmul over the routed rows, 64 x 64 tiled or 8-row), `matmulTiled` (the same tiled kernel over all tokens), `combine` (gate-weighted sum into the residual) and `l2tok` (L2-normalize each token's vector) |
 | `train/spec.js`, `train/kernels.js`, `train/nce.js` | training kernels in the trainers' spec format (named uniforms and bindings, dynamic uniform offsets) and `SpecRunner`, the dispatch runner both trainers extend: LoRA and full-weight forward and backward passes, AdamW, the cosine and InfoNCE losses |
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `SCAN` + `planScan` (exclusive prefix sum), `radixWGSL` + `planSort` (LSD radix sort, needs 17 KB of workgroup memory) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
-
-An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
-its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
-grid)` for its own shaders. Only the shaders its steps use get compiled. A minimal shape:
+grid)` for its own shaders. Only the shaders its steps use get compiled. A shader map entry is a name
+and a WGSL source string. `step` takes that name, up to four u32s each in `params.a` and `params.b` and
+four f32s in `params.f` (the dispatch's uniform), the buffers to bind from binding 2 up, and
+`grid(n)`, which returns the workgroup count for `n = [tokens, sequences]` in the batch. `manifest` is the
+engine's own JSON description of its weights: any object whose nested `{ offset, length }` entries point
+into `bytes`, the weight file as one `Uint8Array`; `upload` copies each tensor to an aligned offset. A
+batch is a list of token-id arrays, each 1 to `maxSeq` (default 128) long. `device` is an ordinary
+`GPUDevice` from `navigator.gpu.requestAdapter()` then `adapter.requestDevice()`. A minimal shape:
 
 ```js
 import { SeqEngine } from "./webgpu-kit/runtime.js";
@@ -44,7 +47,7 @@ const vecs = await eng.embed([ids0, ids1]);         // Float32Array[B * dim]
 ```
 
 Working engines to copy from are in [oaustegard/experiments](https://github.com/oaustegard/experiments):
-`ettin-native/web/engine.js` (Ettin-17m and leaf-ir), `eg2-wgsl-engine/web/engine.js` (EmbeddingGemma 2),
+`ettin-native/web/engine.js` (the Ettin-17m encoder), `eg2-wgsl-engine/web/engine.js` (EmbeddingGemma 2),
 `browser-decider/web/engine.js` (a decision model on 1,024-token inputs), `moederncolbert-bench/web/engine.js`
 (mixture of experts), `lfm-wgsl/web/lfm.js` (a decoder with a KV cache) and `lifesci-ettin/web/distill.js`
 (full-weight training).
@@ -64,10 +67,11 @@ python3 vendor.py path/to/page/webgpu-kit --version v0.1.0
 
 The page's code then imports `./webgpu-kit/runtime.js`, `./webgpu-kit/kernels.js` and so on. The copy keeps the
 library's layout, so the modules' imports of each other need no rewriting. `--only kernels.js` copies just
-the modules named plus what they import (here `runtime.js` and `kernels.js`, 49 KB, against 99 KB for all six).
+the modules named plus what they import (here `runtime.js` and `kernels.js`, 49 KB, against 99 KB for the
+six files of the full library).
 `webgpu-kit.lock.json` in the copy records the tag, the full commit sha and the sha256 of every file, and
 `python3 vendor.py --check path/to/page/webgpu-kit` fails if any file differs from it. A kernel is changed
-here and released, never edited in a copy. To upgrade, vendor the new tag over the old copy and rerun the
+in this repo and released, never edited in a copy. To upgrade, vendor the new tag over the old copy and rerun the
 page's own parity check.
 
 Why this is the default:
@@ -78,7 +82,7 @@ Why this is the default:
 - **The checks run offline.** Each engine's parity check serves its repo from disk to headless Chromium. A
   CDN import would put a network fetch, through whatever proxy the session has, inside every check.
 - **A page directory is self-contained.** Copying it to another site takes the library with it, with no
-  import rewriting (the 2026 `vendor.py` rewrote imports to flat `wgsl-*.js` names for exactly this).
+  import rewriting.
 - **The cost is small and checked.** 99 KB per page at most, and drift is caught by the lock, not by
   discipline: `--check` here, and oaustegard/experiment27's `tools/check.py` runs the same check on every
   experiment.
@@ -106,17 +110,15 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js` and `tests/retrieval_ops.js` in
-headless Chromium on SwiftShader, a CPU WebGPU adapter: 65 cases, about 30 s here. CI (`.github/workflows/ci.yml`)
+headless Chromium on SwiftShader, a CPU WebGPU adapter: 65 cases, about 30 s on a 4-core Linux container. CI (`.github/workflows/ci.yml`)
 runs the same on every push.
 
 - **Ops** (44 cases): each matmul format with bias, GELU, accumulate and alpha; RMS and LayerNorm in all
   three residual modes; attention fused and separate, grouped-query, windowed, head dim 32 to 256;
-  attentionLong to 1,024 tokens; gather; embed t4 / t3 / t8 with alpha and position rows; rope fused and
+  attentionLong to 1,024 tokens; gather; embed t4 / t3 / t8 (int8) with alpha and position rows; rope fused and
   plain; gated gelu, gelu_tanh and silu; pool; l2; the MoE router, grouped matmuls in both kernels and row
   modes, tiled matmul, combine, l2tok. Random inputs and a packed batch of five sequences (1 to 128 tokens)
   against a float64 reference in the same file. A case passes at max |gpu - ref| <= 1e-4 max |ref|.
-  Injecting three bugs (swapped q4 nibbles, a window off by one, the pool divisor off by one) failed the
-  five cases that exercise them.
 - **Training kernels** (16 cases covering all 35 kernels): each forward kernel against a float64 reference,
   each backward kernel against central finite differences of that reference. The worst is 6.6e-6 (the
   AdamW step), the gradients 5e-7 or better.
@@ -130,23 +132,23 @@ the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (appl
 `tests/engine_ab.mjs --repo <checkout> [--ref HEAD] [case ...]` compares whole engines: an engine at a git
 ref against the working tree of the repo that holds it, same weights and inputs, max |diff|. It is how an
 engine is moved onto a new release: vendor the new tag, run it with `--ref HEAD`, expect 0 when no shader
-it uses changed. Its cases name engines in oaustegard/experiments: browser-decider, adapter-library,
-ettin-native, eg2-cut, moedern-1.5M, lfm-350m, lfm3-1.7b and the two trainers. Moving the first six engines
-from `_lib/wgsl` to v0.1.0 (experiments 7bb3cdae) gave max |diff| 0 on all seven inference cases.
+it uses changed. Each case is a named function in `engine_ab.mjs` that loads one engine from an
+oaustegard/experiments checkout, builds it on its weights and runs fixed inputs; add a function there to
+cover a new engine. The weights download once into a cache (`EXPERIMENTS_AB_CACHE`, default
+`/tmp/engine-ab-cache`); the file's header lists each source.
 
 ## Who uses it
 
-In oaustegard/experiments (2026), eg2-wgsl-engine, ettin-native, browser-decider, adapter-library,
-moederncolbert-bench and lfm-wgsl vendor v0.1.0 in their `web/webgpu-kit/`. The repo's other WGSL code still
-imports its frozen `_lib/wgsl/` copy (byte-identical to v0.1.0); its README lists which. In
-oaustegard/experiment27, every experiment vendors a release (`CLAUDE.md` there).
+In oaustegard/experiments, the 2026 experiments repo, six engines vendor a release in their
+`web/webgpu-kit/`: eg2-wgsl-engine, ettin-native, browser-decider, adapter-library, moederncolbert-bench and
+lfm-wgsl. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
 
 ## Versions
 
 Releases are git tags `vMAJOR.MINOR.PATCH`, created as GitHub releases, with `package.json`'s version
 matching. A patch changes no shader output; a minor version adds ops or options and leaves every existing
 output bit-identical; a major version changes an output or an API. Before a release: `npm test` green
-here, and for any shader change, `engine_ab.mjs` on the engines that use it.
+in this repo, and for any shader change, `engine_ab.mjs` on the engines that use it.
 
 ## History
 

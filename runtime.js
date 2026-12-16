@@ -15,7 +15,7 @@
 //
 // A step's grid is a function of n = [tokens, sequences] in the batch, evaluated when it is recorded.
 // Only the shaders a model's steps use are compiled, after _build, so unused kernel variants cost
-// no start-up time. See _lib/wgsl/README.md for the generic-engine plan.
+// no start-up time. HISTORY.md holds the generic-engine plan.
 
 export const MAX_SEQ = 128;   // default longest sequence; an engine can raise it with opts.maxSeq
 export const NONE = 0xffffffff;
