@@ -1,4 +1,5 @@
-// Per-op parity of the shared WGSL kernels (ops.js) and the training kernels (train_ops.js), in headless Chromium on SwiftShader WebGPU.
+// Per-op parity of the shared WGSL kernels (ops.js), the training kernels (train_ops.js), the retrieval ops
+// (retrieval_ops.js) and the ONNX executor's kernels (onnx_ops.js), in headless Chromium on SwiftShader WebGPU.
 //
 //   node tests/check_ops.mjs [filter] [--reps N] [--json out.json]      (from the repo root; npm test runs it)
 //
@@ -42,8 +43,9 @@ const out = await page.evaluate(async ([only, reps]) => {
   const { runOps } = await import("/tests/ops.js");
   const { runTrainOps } = await import("/tests/train_ops.js");
   const { runRetrievalOps } = await import("/tests/retrieval_ops.js");
+  const { runOnnxOps } = await import("/tests/onnx_ops.js");
   const info = adapter.info ?? {}, log = (m) => console.log(m);
-  const results = [...await runOps(device, { only, reps, log }), ...await runTrainOps(device, { only, log }), ...await runRetrievalOps(device, { only, log })];
+  const results = [...await runOps(device, { only, reps, log }), ...await runTrainOps(device, { only, log }), ...await runRetrievalOps(device, { only, log }), ...await runOnnxOps(device, { only, log })];
   return { device: `${info.vendor} ${info.architecture} ${info.description}`.trim(), results };
 }, [only, reps]);
 await browser.close();

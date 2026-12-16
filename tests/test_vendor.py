@@ -30,6 +30,8 @@ class Vendor(unittest.TestCase):
     def test_closure_follows_imports(self):
         self.assertEqual(vendor.closure(["kernels.js"], FILES), ["runtime.js", "kernels.js"])
         self.assertEqual(vendor.closure(["train/kernels.js"], FILES), ["train/spec.js", "train/kernels.js", "train/nce.js"])
+        self.assertEqual(vendor.closure(["onnx/gpu.js"], FILES), ["onnx/onnx.js", "onnx/graph.js", "onnx/gpu.js"])
+        self.assertEqual(vendor.closure(["onnx/graph.js"], FILES), ["onnx/onnx.js", "onnx/graph.js"])
         self.assertEqual(vendor.closure(None, FILES), vendor.MODULES)
 
     def test_every_module_import_is_a_module(self):

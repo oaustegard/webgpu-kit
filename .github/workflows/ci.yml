@@ -1,7 +1,8 @@
 name: ci
 
 # Every kernel's parity case against its float64 reference, in headless Chromium on SwiftShader
-# (a CPU WebGPU adapter: it checks correctness, not speed), plus vendor.py's tests.
+# (a CPU WebGPU adapter: it checks correctness, not speed), the ONNX executor's kernels against its
+# CPU executor there, the CPU executor against onnxruntime-node, plus vendor.py's tests.
 on:
   push:
     branches: [main]
@@ -23,14 +24,20 @@ jobs:
         with:
           python-version: '3.12'
       - run: npm ci
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip   # onnxruntime-node's CPU build ships in the package; skip the CUDA download
       - run: npx playwright install --with-deps chromium
       - name: Kernel parity (tests/check_ops.mjs)
         run: node tests/check_ops.mjs --json ops.json
+      - name: ONNX CPU executor against onnxruntime-node (tests/check_onnx_ort.mjs)
+        run: node tests/check_onnx_ort.mjs --json onnx-ort.json
       - name: vendor.py
         run: python3 -m unittest discover -s tests -p 'test_*.py'
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ops
-          path: ops.json
+          path: |
+            ops.json
+            onnx-ort.json
           if-no-files-found: ignore

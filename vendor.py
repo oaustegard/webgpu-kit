@@ -7,7 +7,7 @@
     python3 vendor.py --check DEST               exit 1 unless DEST matches its lock
 
 DEST is normally `<page dir>/webgpu-kit`, and the page's code imports `./webgpu-kit/runtime.js`. The
-library's own layout is kept (train/ stays a subdirectory), so imports between the modules need no
+library's own layout is kept (train/ and onnx/ stay subdirectories), so imports between the modules need no
 rewriting, and a site that copies the page directory takes the library with it.
 
 The copy is pinned by `webgpu-kit.lock.json` in DEST: source, version tag, full commit sha and the
@@ -34,7 +34,8 @@ from pathlib import Path
 REPO = "oaustegard/webgpu-kit"
 HERE = Path(__file__).resolve().parent
 # The library: every module a page may import. Tests, tooling and docs are not vendored.
-MODULES = ["runtime.js", "kernels.js", "retrieval.js", "train/spec.js", "train/kernels.js", "train/nce.js"]
+MODULES = ["runtime.js", "kernels.js", "retrieval.js", "train/spec.js", "train/kernels.js", "train/nce.js",
+           "onnx/onnx.js", "onnx/graph.js", "onnx/gpu.js"]
 EXTRA = ["LICENSE"]
 LOCK = "webgpu-kit.lock.json"
 IMPORT = re.compile(r"""^\s*import\s[^"';]*?["'](\.{1,2}/[^"']+)["']""", re.M)

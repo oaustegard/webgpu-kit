@@ -1,15 +1,18 @@
 # webgpu-kit
 
-Shape-specialized WGSL compute kernels and a small WebGPU runtime for running hand-written neural
-network engines in a browser tab: text encoders, decision models, a decoder, LoRA and full-weight
-trainers, and the retrieval ops around them (kNN, top-k, scan, radix sort). It is not a framework and
-has no model format or graph compiler. An engine keeps its own hand-written forward pass and calls one
-generator per op, each specialized to its shapes when the shader is compiled. That specialization is
-where the speed comes from: the 4-layer EmbeddingGemma 2 query encoder runs in 0.7 ms per short query
-on a Mac (Apple GPU, Metal 3) against 4.9 ms in onnxruntime-web.
+WGSL compute kernels and a small WebGPU runtime for running neural networks in a browser tab, in two
+ways. Hand-written engines (text encoders, decision models, a decoder, LoRA and full-weight trainers,
+and the retrieval ops around them: kNN, top-k, scan, radix sort) keep their own forward pass and call
+one generator per op, each specialized to its shapes when the shader is compiled. That specialization
+is where the speed comes from: the 4-layer EmbeddingGemma 2 query encoder runs in 0.7 ms per short
+query on a Mac (Apple GPU, Metal 3) against 4.9 ms in onnxruntime-web. The ONNX executor in `onnx/`
+runs an exported `.onnx` file as it stands, node by node: 59 ops, the float ones as WGSL kernels that
+take their shapes at dispatch, so one compiled kernel serves inputs of every size. Datalab's Indra
+Tiny OCR models run on it.
 
-Plain ES modules, no build step, no dependencies. Every op has a parity case against a float64
-reference, run headless on every push. MIT licensed.
+Plain ES modules, no build step, no dependencies. Every kernel has a parity case, run headless on every
+push: the engine ops against a float64 reference, the ONNX kernels against the ONNX CPU executor, which
+is itself checked against onnxruntime-node. MIT licensed.
 
 ## Modules
 
@@ -18,6 +21,9 @@ reference, run headless on every push. MIT licensed.
 | `runtime.js` | `SeqEngine` base class: uniform layout (`HEADER`), weight readers (`BYTE`), shader compilation, one static uniform and bind group per dispatch, packed variable-length batches, whole-file upload with binding windows, aligned per-tensor upload, `embed` / `embedTo` / `probe` / `destroy` |
 | `kernels.js` | block templates and their recording helpers: `matmul` (weight formats q4 MatMulNBits, int8 per column, f32, each a WGSL snippet for one k-block inside a common loop and epilogue: a scalar multiplier `alpha`, column scale, bias, GELU, accumulate), `norm` (RMS or LayerNorm, residual before or after, layer scalar), `attention` (grouped-query, sliding window, separate or fused qkv, head dim up to 512), `pool`, `l2`, `attentionLong` and `gather` (sequences to 1,024 tokens), `embed` (token tables stored as t4, 4-bit, or t3, 3-bit, each with an fp16 scale per 32 values), `ropeTable` and `rope`, `gated` (gelu, gelu_tanh, silu); the MoE ops `route` (top-2 of up to 8 experts into per-expert row lists), `expertMatmul` (grouped f32 matmul over the routed rows, 64 x 64 tiled or 8-row), `matmulTiled` (the same tiled kernel over all tokens), `combine` (gate-weighted sum into the residual) and `l2tok` (L2-normalize each token's vector) |
 | `train/spec.js`, `train/kernels.js`, `train/nce.js` | training kernels in the trainers' spec format (named uniforms and bindings, dynamic uniform offsets) and `SpecRunner`, the dispatch runner both trainers extend: LoRA and full-weight forward and backward passes, AdamW, the cosine and InfoNCE losses |
+| `onnx/onnx.js` | `parseModel`: reads a `.onnx` file (protobuf) into nodes, attributes, initializers, inputs, outputs, opset and metadata; float32, float16, int64, int32, int8, uint8, int4, uint4 and bool tensors; tensors stored as external data are refused |
+| `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 59 ops |
+| `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, buffers pooled within a run |
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `SCAN` + `planScan` (exclusive prefix sum), `radixWGSL` + `planSort` (LSD radix sort, needs 17 KB of workgroup memory) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
@@ -52,6 +58,43 @@ Working engines to copy from are in [oaustegard/experiments](https://github.com/
 (mixture of experts), `lfm-wgsl/web/lfm.js` (a decoder with a KV cache) and `lifesci-ettin/web/distill.js`
 (full-weight training).
 
+## Running an ONNX model
+
+```js
+import { Graph } from "./webgpu-kit/onnx/graph.js";
+import { GpuGraph } from "./webgpu-kit/onnx/gpu.js";
+
+const g = Graph.fromBytes(new Uint8Array(await (await fetch("model.onnx")).arrayBuffer()));
+const r = new GpuGraph(device, g);
+const out = await r.run({ x: { dtype: "f32", dims: [1, 3, 224, 224], data } });   // { [output name]: tensor }
+```
+
+`g.run(feeds)` returns the same outputs from the CPU executor. A tensor is `{ dtype, dims, data }`:
+`"f32"` with a `Float32Array`, `"i64"` with a `Float64Array` (integers, exact to 2^53) or `"bool"` with a
+`Uint8Array`. `run(feeds, names)` returns the values named instead of the declared outputs, and
+`g.append(nodes)` adds nodes after the model's own, in the parsed form `{ op, inputs, outputs, attrs }`.
+Indra Tiny appends Softmax and ReduceMax to its text recognizer, so a run reads back one probability
+per frame where the model's output has 1,698.
+
+Models from opset 11 up load. The ops are Abs, Add, And, ArgMax, AveragePool, BatchNormalization,
+Cast, Clip, Concat, Constant, ConstantOfShape, Conv, Cos, DepthToSpace, DequantizeLinear, Div, Equal,
+Erf, Exp, Expand, Flatten, Gather, Gemm, Greater, HardSwish, Identity, LayerNormalization, Less,
+MatMul, Max, MaxPool, Min, Mod, Mul, Neg, Not, Or, Pow, Range, ReduceMax, ReduceMean, ReduceSum, Relu,
+Reshape, Resize, Shape, Sigmoid, Sin, Slice, Softmax, Softplus, Split, Sqrt, Squeeze, Sub, Transpose,
+Unsqueeze, Where and Xor. Conv is 1-D or 2-D with groups, strides, dilations and explicit pads;
+MaxPool and AveragePool are 2-D; Resize is nearest-neighbour with asymmetric coordinates and floor
+rounding. A model with an op outside the list fails when it loads. An attribute an op does not
+implement (`auto_pad`, pooling dilations, the other Resize modes) fails when the op runs, on both
+executors.
+
+On the GPU, the forms of an op that have no kernel run on the CPU, their GPU inputs read back first:
+integer inputs, Gemm with `alpha`, `beta` or `transA`, Slice with a negative step, reduction axes that
+are not contiguous, ArgMax with `select_last_index`. After a run, `r.stats` counts `cpuOps`, `reads`
+and `dispatches`. Float and bool feeds are uploaded when a run starts (`{ uploadFeeds: false }` in the
+constructor leaves them on the CPU until an op uploads them), weights on first use, where they stay.
+A model with a tensor over 128 MiB needs `maxStorageBufferBindingSize` and `maxBufferSize` raised
+from WebGPU's defaults: request the adapter's own limits in `requestDevice`.
+
 ## Using it in a page
 
 Pages are static files, so the library reaches a page in one of two ways. Both pin a release tag.
@@ -59,16 +102,16 @@ Pages are static files, so the library reaches a page in one of two ways. Both p
 **Default: vendor a pinned copy into the page's directory.**
 
 ```sh
-curl -sSfL https://raw.githubusercontent.com/oaustegard/webgpu-kit/v0.1.0/vendor.py \
-  | python3 - path/to/page/webgpu-kit --version v0.1.0
+curl -sSfL https://raw.githubusercontent.com/oaustegard/webgpu-kit/v0.2.0/vendor.py \
+  | python3 - path/to/page/webgpu-kit --version v0.2.0
 # or, from a checkout of this repo sitting on the tag:
-python3 vendor.py path/to/page/webgpu-kit --version v0.1.0
+python3 vendor.py path/to/page/webgpu-kit --version v0.2.0
 ```
 
 The page's code then imports `./webgpu-kit/runtime.js`, `./webgpu-kit/kernels.js` and so on. The copy keeps the
 library's layout, so the modules' imports of each other need no rewriting. `--only kernels.js` copies just
-the modules named plus what they import (here `runtime.js` and `kernels.js`, 49 KB, against 99 KB for the
-six files of the full library).
+the modules named plus what they import (here `runtime.js` and `kernels.js`, 49 KB, against 176 KB for the
+nine files of the full library; `--only onnx/gpu.js` copies the three ONNX files, 77 KB).
 `webgpu-kit.lock.json` in the copy records the tag, the full commit sha and the sha256 of every file, and
 `python3 vendor.py --check path/to/page/webgpu-kit` fails if any file differs from it. A kernel is changed
 in this repo and released, never edited in a copy. To upgrade, vendor the new tag over the old copy and rerun the
@@ -83,7 +126,7 @@ Why this is the default:
   CDN import would put a network fetch, through whatever proxy the session has, inside every check.
 - **A page directory is self-contained.** Copying it to another site takes the library with it, with no
   import rewriting.
-- **The cost is small and checked.** 99 KB per page at most, and drift is caught by the lock, not by
+- **The cost is small and checked.** 176 KB per page at most, and drift is caught by the lock, not by
   discipline: `--check` here, and oaustegard/experiment27's `tools/check.py` runs the same check on every
   experiment.
 
@@ -91,8 +134,8 @@ Why this is the default:
 lives outside a repo:
 
 ```js
-import { SeqEngine } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.1.0/runtime.js";
-import { KERNELS, matmul } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.1.0/kernels.js";
+import { SeqEngine } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.2.0/runtime.js";
+import { KERNELS, matmul } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.2.0/kernels.js";
 ```
 
 Always a tag or a full commit sha, never `@main`: jsDelivr caches a branch for hours, so `@main` can serve
@@ -105,13 +148,14 @@ Request `maxComputeWorkgroupStorageSize` from the adapter (as `tests/check_ops.m
 
 ```sh
 npm ci && npx playwright install chromium      # once
-npm test                                       # parity cases, then vendor.py's unit tests
+npm test                                       # parity cases, the onnxruntime check, vendor.py's unit tests
 node tests/check_ops.mjs attn                  # only the cases whose name contains "attn"
 ```
 
-`tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js` and `tests/retrieval_ops.js` in
-headless Chromium on SwiftShader, a CPU WebGPU adapter: 65 cases, about 30 s on a 4-core Linux container. CI (`.github/workflows/ci.yml`)
-runs the same on every push.
+`tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js` and
+`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 163 cases, about 30 s on a
+4-core Linux container. `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
+onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
 
 - **Ops** (44 cases): each matmul format with bias, GELU, accumulate and alpha; RMS and LayerNorm in all
   three residual modes; attention fused and separate, grouped-query, windowed, head dim 32 to 256;
@@ -122,6 +166,16 @@ runs the same on every push.
 - **Training kernels** (16 cases covering all 35 kernels): each forward kernel against a float64 reference,
   each backward kernel against central finite differences of that reference. The worst is 6.6e-6 (the
   AdamW step), the gradients 5e-7 or better.
+- **ONNX** (98 cases): every op in `onnx/graph.js`'s `OPS`, each in a one-node graph that
+  `tests/onnx_build.js` encodes in memory, or in a short chain: weights folded at load (DequantizeLinear
+  per tensor, per axis and int4 blocked; float16 through Cast), integer shape arithmetic around a GPU
+  tensor, an MLP block. The cases follow the paths the kernels take: short and long rows, the pointwise
+  and the direct convolution, grouped, depthwise and 1-D convolution, broadcast strides. The GPU
+  executor's outputs must match the CPU executor's to 1e-4 of the largest value, bool and integer outputs
+  exactly, and each case fixes how many of its ops may run on the CPU, so a kernel cannot pass by being
+  skipped. Three cases check that both executors refuse attributes they do not implement.
+  `check_onnx_ort.mjs` holds the CPU executor to onnxruntime-node on the other 95 cases at the same
+  tolerance (the worst is 6.5e-7, MatMul with K = 300) and fails if an op in `OPS` has no case.
 - **Retrieval** (5 cases): kNN in f32 and as a self-excluding graph, multi-pass top-k, a three-level scan
   and the radix sort, against exact references.
 
@@ -141,7 +195,7 @@ cover a new engine. The weights download once into a cache (`EXPERIMENTS_AB_CACH
 
 In oaustegard/experiments, the 2026 experiments repo, six engines vendor a release in their
 `web/webgpu-kit/`: eg2-wgsl-engine, ettin-native, browser-decider, adapter-library, moederncolbert-bench and
-lfm-wgsl. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
+lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
 
 ## Versions
 
@@ -153,6 +207,7 @@ in this repo, and for any shader change, `engine_ab.mjs` on the engines that use
 ## History
 
 The library grew in `_lib/wgsl/` of oaustegard/experiments from 2026-10-26 and moved here on 2026-12-16
-with its 20 commits of history (split from experiments at `4625759a`). [HISTORY.md](HISTORY.md) holds its
+with its 20 commits of history (split from experiments at `4625759a`). `onnx/` was written for Indra Tiny
+in that repo's `indra-tiny/web/` on 2026-12-16 and moved here for v0.2.0. [HISTORY.md](HISTORY.md) holds the library's
 plan and migration record from that repo, including the parity numbers for each engine as it moved onto the
 shared kernels.
