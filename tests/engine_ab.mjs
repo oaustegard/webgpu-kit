@@ -1,23 +1,29 @@
 // A/B an engine at a git ref against the working tree, on the same weights and inputs, in headless
-// Chromium on SwiftShader. Use it when moving an engine onto shared kernels: a move that changes no
-// shader should give identical outputs, and any other move shows its max |diff|.
+// Chromium on SwiftShader. Use it when moving an engine onto shared kernels, or onto a new webgpu-kit
+// version: a move that changes no shader should give identical outputs, and any other move shows its
+// max |diff|.
 //
-//   node _lib/wgsl/tests/engine_ab.mjs [--ref HEAD] [case ...]
+//   node tests/engine_ab.mjs --repo <checkout> [--ref HEAD] [case ...]
 //
-// The ref's tree is exported (git archive) to a temp dir and served under /__old/; the working tree
-// under /. Each case below loads its engine from both, runs the same batches, and reports max |diff|.
-// Exits 1 when a case's max |diff| exceeds its tolerance (0 by default: bit-identical).
+// The engines live in the repo that uses them, not here, so the cases name paths in a checkout of
+// oaustegard/experiments (the 2026 repo; --repo, or EXPERIMENTS_REPO). The ref's tree is exported (git archive)
+// to a temp dir and served under /__old/; the working tree under /. Each case below loads its engine from both,
+// runs the same batches, and reports max |diff|. Exits 1 when a case's max |diff| exceeds its tolerance (0 by
+// default: bit-identical). A case's `dirs` are the paths `git archive` exports at the ref; list every directory
+// the engine imports from at that ref (its web/ directory, which holds its pinned webgpu-kit/ copy, and the
+// old in-repo library at _lib/wgsl).
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 const { chromium } = createRequire(import.meta.url)("playwright");
 
-const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const args = process.argv.slice(2);
+const pi = args.indexOf("--repo");
+const REPO = path.resolve(pi < 0 ? (process.env.EXPERIMENTS_REPO ?? "") : args.splice(pi, 2)[1]);
+if (!fs.existsSync(path.join(REPO, ".git"))) { console.error("engine_ab: --repo <checkout of the repo whose engines to compare>"); process.exit(2); }
 const ri = args.indexOf("--ref");
 const ref = ri < 0 ? "HEAD" : args.splice(ri, 2)[1];
 const only = args;

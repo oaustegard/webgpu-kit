@@ -1,0 +1,16 @@
+{
+  "name": "webgpu-kit",
+  "version": "0.1.0",
+  "description": "Shape-specialized WGSL kernels and a small WebGPU runtime for hand-written model engines in the browser",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "repository": "github:oaustegard/webgpu-kit",
+  "files": ["runtime.js", "kernels.js", "retrieval.js", "train/", "LICENSE", "README.md"],
+  "scripts": {
+    "test": "node tests/check_ops.mjs && python3 -m unittest discover -s tests -p 'test_*.py'"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

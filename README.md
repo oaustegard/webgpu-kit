@@ -1,187 +1,146 @@
-# `_lib/wgsl/`: the shared WebGPU kernel library
+# webgpu-kit
 
-The hand-written WGSL models in this repo (text encoders, decision models, a decoder, LoRA and
-full-weight trainers) began as copies of each other. This directory is where the copies are merged:
-one shape-specialized generator per op, each with a parity case, and a small runtime the engines
-build on. Engines importing it today: `eg2-wgsl-engine` (EmbeddingGemma 2), `ettin-native`
-(Ettin-17m, leaf-ir), `browser-decider`, `adapter-library`, `moederncolbert-bench` and `lfm-wgsl`.
-The migration plan for the rest is under "Kernel library" below.
+Shape-specialized WGSL compute kernels and a small WebGPU runtime for running hand-written neural
+network engines in a browser tab: text encoders, decision models, a decoder, LoRA and full-weight
+trainers, and the retrieval ops around them (kNN, top-k, scan, radix sort). It is not a framework and
+has no model format or graph compiler. An engine keeps its own hand-written forward pass and calls one
+generator per op, each specialized to its shapes when the shader is compiled. That specialization is
+where the speed comes from: the 4-layer EmbeddingGemma 2 query encoder runs in 0.7 ms per short query
+on a Mac (Apple GPU, Metal 3) against 4.9 ms in onnxruntime-web.
+
+Plain ES modules, no build step, no dependencies. Every op has a parity case against a float64
+reference, run headless on every push. MIT licensed.
+
+## Modules
 
 | File | What |
 |---|---|
+|---|---|
 | `runtime.js` | `SeqEngine` base class: uniform layout (`HEADER`), weight readers (`BYTE`), shader compilation, one static uniform and bind group per dispatch, packed variable-length batches, whole-file upload with binding windows, aligned per-tensor upload, `embed` / `embedTo` / `probe` / `destroy` |
 | `kernels.js` | block templates and their recording helpers: `matmul` (weight formats q4 MatMulNBits, int8 per column, f32, each a WGSL snippet for one k-block inside a common loop and epilogue: alpha, column scale, bias, GELU, accumulate), `norm` (RMS or LayerNorm, residual before or after, layer scalar), `attention` (grouped-query, sliding window, separate or fused qkv, head dim up to 512), `pool`, `l2`, `attentionLong` and `gather` (sequences to 1,024 tokens), `embed` (t4 / t3 token tables), `ropeTable` and `rope`, `gated` (gelu, gelu_tanh, silu); the MoE ops `route` (top-2 of up to 8 experts into per-expert row lists), `expertMatmul` (grouped f32 matmul over the routed rows, 64 x 64 tiled or 8-row), `matmulTiled` (the same tiled kernel over all tokens), `combine` (gate-weighted sum into the residual) and `l2tok` |
-| `tests/ops.js`, `tests/train_ops.js`, `tests/check_ops.mjs` | per-op parity cases against float64 references (finite differences for the backward kernels), and their headless runner; the same cases time each op on a real GPU through `gpu-bridge/jobs/wgsl-ops` |
-| `tests/engine_ab.mjs` | an engine at a git ref against the working tree, same weights and inputs, max \|diff\| (0 expected when a move changes no shader); cases for browser-decider, adapter-library, ettin-native, eg2-cut, moedern-1.5M, lora-trainer and distill-trainer (weights not in git are downloaded once to a cache), add one per migrated engine |
 | `train/spec.js`, `train/kernels.js`, `train/nce.js` | training kernels in the trainers' spec format (named uniforms and bindings, dynamic uniform offsets) and `SpecRunner`, the dispatch runner both trainers extend: LoRA and full-weight forward and backward passes, AdamW, the cosine and InfoNCE losses |
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `SCAN` + `planScan` (exclusive prefix sum), `radixWGSL` + `planSort` (LSD radix sort, needs 17 KB of workgroup memory) |
-| `tests/train_ops.js`, `tests/retrieval_ops.js` | the training kernels' and retrieval ops' parity cases, run by `check_ops.mjs` and the `wgsl-ops` bridge job after `ops.js` |
-| `vendor.py` | copies an engine plus `runtime.js`, `kernels.js` and `retrieval.js` (as `wgsl-*.js`) into a site directory, rewriting the imports |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
-grid)` for its own shaders. Only the shaders its steps use get compiled. Engines import `../../_lib/wgsl/runtime.js` and `kernels.js`, so a page that uses one must also
-publish both: `pages.json` lists them next to `eg2-wgsl-engine/web`, and `vendor.py` handles copies
-made for the site repo.
+
+An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
+its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
+grid)` for its own shaders. Only the shaders its steps use get compiled. A minimal shape:
+
+```js
+import { SeqEngine } from "./webgpu-kit/runtime.js";
+import { KERNELS, matmul, norm, attention, pool, l2 } from "./webgpu-kit/kernels.js";
+
+class MyEncoder extends SeqEngine {
+  async _build(bytes) {
+    this.shaders = { ...KERNELS, ...MY_SHADERS };   // the kernels.js templates plus the engine's own
+    // upload weights, allocate buffers, then record the forward pass with matmul(), norm(), attention(),
+    // pool(), l2() and this.step(kind, params, bufs, grid)
+  }
+}
+const eng = await MyEncoder.create(device, manifest, bytes, { maxTokens: 512, maxSeqs: 16 });
+const vecs = await eng.embed([ids0, ids1]);         // Float32Array[B * dim]
+```
+
+Working engines to copy from are in [oaustegard/experiments](https://github.com/oaustegard/experiments):
+`ettin-native/web/engine.js` (Ettin-17m and leaf-ir), `eg2-wgsl-engine/web/engine.js` (EmbeddingGemma 2),
+`browser-decider/web/engine.js` (a decision model on 1,024-token inputs), `moederncolbert-bench/web/engine.js`
+(mixture of experts), `lfm-wgsl/web/lfm.js` (a decoder with a KV cache) and `lifesci-ettin/web/distill.js`
+(full-weight training).
+
+## Using it in a page
+
+Pages are static files, so the library reaches a page in one of two ways. Both pin a release tag.
+
+**Default: vendor a pinned copy into the page's directory.**
+
+```sh
+curl -sSfL https://raw.githubusercontent.com/oaustegard/webgpu-kit/v0.1.0/vendor.py \
+  | python3 - path/to/page/webgpu-kit --version v0.1.0
+# or, from a checkout of this repo sitting on the tag:
+python3 vendor.py path/to/page/webgpu-kit --version v0.1.0
+```
+
+The page's code then imports `./webgpu-kit/runtime.js`, `./webgpu-kit/kernels.js` and so on. The copy keeps the
+library's layout, so the modules' imports of each other need no rewriting. `--only kernels.js` copies just
+the modules named plus what they import (here `runtime.js` and `kernels.js`, 49 KB, against 99 KB for all six).
+`webgpu-kit.lock.json` in the copy records the tag, the full commit sha and the sha256 of every file, and
+`python3 vendor.py --check path/to/page/webgpu-kit` fails if any file differs from it. A kernel is changed
+here and released, never edited in a copy. To upgrade, vendor the new tag over the old copy and rerun the
+page's own parity check.
+
+Why this is the default:
+
+- **Nothing at run time depends on a third party.** The pages are long-lived demos on austegard.com. A
+  vendored copy is served from the same origin as the page: no CDN outage, purge, block or CORS rule can
+  break it, and a service worker can cache it with the page for offline use.
+- **The checks run offline.** Each engine's parity check serves its repo from disk to headless Chromium. A
+  CDN import would put a network fetch, through whatever proxy the session has, inside every check.
+- **A page directory is self-contained.** Copying it to another site takes the library with it, with no
+  import rewriting (the 2026 `vendor.py` rewrote imports to flat `wgsl-*.js` names for exactly this).
+- **The cost is small and checked.** 99 KB per page at most, and drift is caught by the lock, not by
+  discipline: `--check` here, and the experiment repos run it in their own checks.
+
+**Alternative: import from jsDelivr at a tag**, for a sketch, a gist, a gpu-bridge job, or any page that
+lives outside a repo:
+
+```js
+import { SeqEngine } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.1.0/runtime.js";
+import { KERNELS, matmul } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.1.0/kernels.js";
+```
+
+Always a tag or a full commit sha, never `@main`: jsDelivr caches a branch for hours, so `@main` can serve
+a stale file, and one page can get two versions of the library across two modules.
+
+Device limits: `retrieval.js`'s radix sort needs 17 KB of workgroup memory, over WebGPU's 16 KB default.
+Request `maxComputeWorkgroupStorageSize` from the adapter (as `tests/check_ops.mjs` does) when you use it.
 
 ## Checks
 
-Per op: `node _lib/wgsl/tests/check_ops.mjs [filter]` runs every case in `tests/ops.js` (43 on
-2026-11-09: each matmul format with bias, GELU, accumulate and alpha; RMS and LayerNorm in all three
-residual modes; attention fused and separate, grouped-query, windowed, head dim 32 to 256; attentionLong to
-1,024 tokens; gather; embed t4 / t3 / t8 with alpha and position rows; rope fused and plain; gated gelu,
-gelu_tanh and silu; pool; l2; the MoE router, grouped matmuls in both kernels and row modes, tiled
-matmul, combine, l2tok)
-on random inputs and a packed batch of five sequences (1 to 128 tokens), against a float64 reference
-in the same file. A case passes at max |gpu - ref| <= 1e-4 max |ref|; today's worst is 2.4e-7. It
-takes 7 s. Injecting three bugs (swapped q4 nibbles, a window off by one, the pool divisor off by
-one) failed the five cases that exercise them. On a real GPU the same cases are timed per op by the
-bridge job `gpu-bridge/jobs/wgsl-ops` (inputs `{ sha, only, reps, rounds }`); that is the per-op
-baseline a kernel change is compared against. First run, `wgsl-ops-1` on the Mac (apple metal-3,
-Chrome 156, 2026-11-07): 19/19 pass, worst 2.4e-7; 0.006 to 0.040 ms per dispatch at these small
-shapes, so the numbers mostly measure dispatch cost and catch regressions, not throughput
-(`tests/results/wgsl-ops-1-mac.json`).
-
-The same command then runs the training kernels in `tests/train_ops.js` (16 cases covering all 35 kernels): each forward
-kernel against a float64 reference, and each backward kernel against central finite differences of
-that reference in float64 (the 4-bit embed and copy; LayerNorm input, weight and bias grads, also through `ln_wpart` and with
-accumulate; rope; attention global and windowed over a padded batch; GeGLU; bias + GELU and the bias
-column sum; the head projection; segment cross-entropy; gather / scatter; mean pool; cosine loss; the
-token-table gradient through `embed_f`; InfoNCE through `recordNce`; split-K `mm` with strided operands
-and `sumz`; one clipped AdamW step). Same 1e-4 bar; the worst is 6.5e-6 (the AdamW step), the
-gradients 5e-7 or better. Three injected bugs in `ln_bwd`, `attn_bkv` and `ln_pgrad` failed the four
-cases that exercise them. The bridge job runs them after the timed ops (`train: false` skips them). On the Mac (apple metal-3, `wgsl-ops-step3`, 2026-11-07) all 47 cases pass; the training
-cases' worst is 2.0e-5 (the AdamW step), the gradients 4.3e-7 or better (`tests/results/wgsl-ops-step3-mac.json`).
-
-Per engine, in headless Chromium on SwiftShader:
-
-```bash
-python3 eg2-wgsl-engine/run/check.py            # EG2 cut (needs out/model/, see that RESULTS.md)
-python3 eg2-wgsl-engine/run/check.py --full     # full EG2 (out/full/, from Hugging Face)
-python3 ettin-native/run/check_wgsl.py          # Ettin-17m t4/t3, leaf-ir (web/models/*/model.onnx)
-python3 eg2-vocab-codebook/run/engine_check.py DIR   # EG2 cut with an rhq token table
+```sh
+npm ci && npx playwright install chromium      # once
+npm test                                       # parity cases, then vendor.py's unit tests
+node tests/check_ops.mjs attn                  # only the cases whose name contains "attn"
 ```
 
-Run all four after touching `runtime.js`. Each passes at cosine >= 0.9999 against onnxruntime CPU or
-the NumPy reference.
+`tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js` and `tests/retrieval_ops.js` in
+headless Chromium on SwiftShader, a CPU WebGPU adapter: 65 cases, about 30 s here. CI (`.github/workflows/ci.yml`)
+runs the same on every push.
 
-## Plan
+- **Ops** (44 cases): each matmul format with bias, GELU, accumulate and alpha; RMS and LayerNorm in all
+  three residual modes; attention fused and separate, grouped-query, windowed, head dim 32 to 256;
+  attentionLong to 1,024 tokens; gather; embed t4 / t3 / t8 with alpha and position rows; rope fused and
+  plain; gated gelu, gelu_tanh and silu; pool; l2; the MoE router, grouped matmuls in both kernels and row
+  modes, tiled matmul, combine, l2tok. Random inputs and a packed batch of five sequences (1 to 128 tokens)
+  against a float64 reference in the same file. A case passes at max |gpu - ref| <= 1e-4 max |ref|.
+  Injecting three bugs (swapped q4 nibbles, a window off by one, the pool divisor off by one) failed the
+  five cases that exercise them.
+- **Training kernels** (16 cases covering all 35 kernels): each forward kernel against a float64 reference,
+  each backward kernel against central finite differences of that reference. The worst is 6.6e-6 (the
+  AdamW step), the gradients 5e-7 or better.
+- **Retrieval** (5 cases): kNN in f32 and as a self-excluding graph, multi-pass top-k, a three-level scan
+  and the radix sort, against exact references.
 
-### Kernel library (2026-11-07)
+SwiftShader's correctness counts and its timings do not. On a real GPU the same cases are timed per op by
+the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in
+`tests/results/`.
 
-Oskar's go (2026-11-06) widens this directory from the three encoders' shared runtime into one
-ingredient-level kernel library for every WGSL model in the repo, inference and training: one
-generator per op, specialized to its shapes at compile time (that is where the 0.7 ms vs 4.9 ms of
-ORT-web came from), a parity case per op in `tests/ops.js`, and engines that keep their
-hand-written forward pass as the graph runner. It is not a general framework, so the model spec and
-ONNX importer of phases 3 and 4 below are parked unless a model makes the hand-written pass the
-bottleneck.
+`tests/engine_ab.mjs --repo <checkout> [--ref HEAD] [case ...]` compares whole engines: an engine at a git
+ref against the working tree of the repo that holds it, same weights and inputs, max |diff|. It is how an
+engine is moved onto a new release: vendor the new tag, run it with `--ref HEAD`, expect 0 when no shader
+it uses changed. Its cases name engines in oaustegard/experiments.
 
-Inventory of the WGSL ML code outside this directory:
+## Versions
 
-| where | kernels it owns | relation to `_lib/wgsl` |
-|---|---|---|
-| `eg2-wgsl-engine/web/engine.js` | embed q4 / rhq, prep, gelumul | imports runtime and kernels |
-| `ettin-native/web/engine.js` | embed, rope, glu | imports runtime and kernels |
-| `browser-decider/web/`, `adapter-library/web/` | engine: embed, rope, glu (ettin-native's); `wgsl/` is a vendored fork of this directory with `MAX_SEQ` 1024, `attnLongWGSL` (keys beyond one workgroup) and `GATHER`; adapter-library adds the LoRA side path | fork, two copies |
-| `moederncolbert-bench/web/engine.js` | hash embed, rms, rope, attn, route, zero, gmm, mmt, glu, combine, l2tok | imports runtime and kernels, most ops its own |
-| `lfm-wgsl/web/lfm.js`, `lfm3.js` | decoder: embed, gemv, short conv with state, rope into KV cache, cached attention, swiglu, last-token | imports runtime and the q4 matmul |
-| `ettin-wgsl-train/web/train.js` | 26 forward and backward kernels: embed, ln, ln_bwd, ln_pgrad, tiled mm, sumz, rope, rope_bwd, attn, attn_bq, attn_bkv, geglu, geglu_bwd, gather, scatter, bias_gelu, gelu_bwd, colsum, head_out, head_out_bwd, loss, sqsum, norm, adamw | own spec format (named uniforms and bindings), own runtime with dynamic uniform offsets |
-| `lifesci-ettin/web/distill.js` | full-weight gradients: embed_f, ln_wpart, pool, unpool, cosloss, tgrad | imports train.js |
-| `leaf-wasm/web/leaf-gpu.js` | embed, matmul, attn, addln, pool | retired in step 6 (`leaf-engine.js` runs the same file on SmallEngine) |
-| `embeddinggemma2-webgpu-tail/web/tail.js`, `gpu-bridge/jobs/{knn,knngraph,scan,sort}` | retrieval: encode, dot_row, scan, colsum, topk, sort | top-k, kNN, scan and sort in `retrieval.js` since step 6; tail.js keeps its remex-specific encode, prep, LUT scan and colsum |
-| `trm-doom`, `image-to-wgsl`, `ettin-kernel-profile` | small one-off models and a profiling job | standalone |
+Releases are git tags `vMAJOR.MINOR.PATCH`, created as GitHub releases, with `package.json`'s version
+matching. A patch changes no shader output; a minor version adds ops or options and leaves every existing
+output bit-identical; a major version changes an output or an API. Before a release: `npm test` green
+here, and for any shader change, `engine_ab.mjs` on the engines that use it.
 
-Not WGSL, so nothing to fold: `hier-router` (PyTorch; its routers would run on adapter-library's
-engine) and the live tagger (transformers.js). Graphics, audio and physics shaders
-(camera-resonator, paper-drum, room-drum, navier-stokes-explainer and the like) are out of scope.
+## History
 
-Migration order. Every step ends with that engine's own check at cosine >= 0.9999, its ops in
-`tests/ops.js`, and a bridge A/B on the Mac within 5% of the old commit, with the device named:
-
-0. **Per-op test spine** (done 2026-11-07): `tests/ops.js`, `tests/check_ops.mjs`, bridge job
-   `wgsl-ops` for the per-op baseline.
-1. **Fold the browser-decider / adapter-library fork back** (done 2026-11-07). `maxSeq` is a
-   SeqEngine option (default 128, the two decider engines pass 1024), `attentionLong` and `gather`
-   live in `kernels.js` with cases, both `web/wgsl/` copies are gone and the engines import
-   `../../_lib/wgsl/`, which `pages.json` publishes with them. `tests/engine_ab.mjs` gives max |diff|
-   0 against the forked versions for both engines (sequences of 1 to 1,024 tokens, router and a
-   spike), and adapter-library's own page check passes its fixtures (6/6 argmax, logits within
-   3.9e-5 of NumPy). On the Mac (bridge job `engine-ab`, run `engine-ab-1`, apple metal-3) outputs
-   are identical and `score()` time is within 0.98x to 1.01x of the fork for 60, 829 and 1,500 tokens
-   (`tests/results/engine-ab-1-mac.json`).
-2. **Forward ops duplicated across engines** (done 2026-11-07).
-   `embed` (token tables t4 and t3, optional alpha and BERT position rows), `ropeTable` + `rope`
-   (fused q/k rows or a plain buffer, any number of theta tables) and `gated` (gelu, gelu_tanh or
-   silu times a second operand, ModernBERT's [gate | up] row or in place against a strided buffer)
-   replace each engine's copy. ettin-native, browser-decider and adapter-library now define no
-   shaders of their own; eg2-wgsl-engine keeps only its q4 and rhq tables and the fused
-   norm-plus-RoPE `prep`; moederncolbert-bench keeps its MoE, hash-embedding and ColBERT ops for
-   step 4. `tests/engine_ab.mjs` gives max |diff| 0 against the previous commit for all five
-   engines (decider, adapter-library with router and a spike, Ettin-17m, the EG2 cut, MoEdernColBERT
-   1.5M with both matmul paths). On the Mac (apple metal-3) outputs are identical for the EG2 cut,
-   Ettin-17m, the decider and adapter-library; EG2 cut 0.9 / 0.9 ms short and 1.9 / 1.9 ms at 118
-   tokens, Ettin 0.7 / 0.7 ms (`wgsl-ab-step2`); decider and spike `score()` 0.98x to 1.03x, after a
-   rerun with 12 rounds put the decider's one 1.07x reading at 1.004x (`engine-ab-step2`, `-step2b`,
-   in `tests/results/`). MoEdernColBERT was checked on SwiftShader only. LFM's SwiGLU waits for step 5.
-3. **Training ops** into `train/` (done 2026-11-07). Done: `train/spec.js` (the trainers' spec
-   format, `wgsl()`, `grid()`, the erf GELU and its derivative, the workgroup reductions),
-   `train/kernels.js` (`kernels(C)`, the LoRA trainer's 26 forward and backward kernels, and
-   `fullKernels(C)`, which adds lifesci-ettin's full-weight gradients and pooling losses) and
-   `train/nce.js` (the in-batch contrastive loss). ettin-wgsl-train's `train.js` re-exports them, so
-   decider-lora-creator and the bridge jobs that import it are unchanged. All 60 shaders are
-   byte-identical to before, and `tests/engine_ab.mjs` gives max |diff| 0 for both trainers (loss,
-   every gradient and one AdamW step; the full-weight trainer under both the cosine and the
-   contrastive loss). Both trainers now extend `SpecRunner` in `train/spec.js` (uniform slots, bind
-   group cache, `op` / `buf` / `clear` / `flush` / `read`) instead of carrying a copy each; also max
-   |diff| 0. Every training kernel has a parity case (`tests/train_ops.js`, finite differences for
-   the backward ones). The trainer's forward ops (LayerNorm, rope, attention, GeGLU) stay separate
-   from the inference ones (Oskar, 2026-11-07): the trainer pads batches and saves values for the
-   backward pass, inference packs variable-length sequences, and merging them would mean rewriting
-   the backward kernels or slowing inference to remove about four kernels.
-4. **MoE ops** from moederncolbert-bench (done 2026-11-08): `route`, `expertMatmul`, `matmulTiled`,
-   `combine` and `l2tok` in `kernels.js`, their six shaders byte-identical to the engine's, which now
-   defines only its hash embedding, RMSNorm and 512-token attention. `engine_ab.mjs moedern-1.5M`
-   (both matmul paths) gives max |diff| 0. Eleven per-op cases; the router is compared as its gates
-   plus each slot's expert rebuilt from the lists, since the atomics leave list order free.
-   Injected bugs in the router's lists, the 8-row grouped matmul and the combine failed their cases.
-   On the Mac (apple metal-3, `wgsl-ops-step4`) all 58 cases pass, the MoE ones at 4.3e-7 or better,
-   0.005 to 0.08 ms each (`tests/results/wgsl-ops-step4-mac.json`). No engine timing run: the
-   shaders and dispatch sequence are unchanged.
-5. **Decoder ops** from lfm-wgsl: gemv, short conv with state, KV-cache rope and attention. Skipped
-   (Oskar, 2026-11-08).
-6. **Retrieval ops** (done 2026-11-09) into `retrieval.js`: tail.js's top-k (shader byte-identical,
-   tail.js imports it; its own edge-case page `test_topk.html` gives 0 mismatches over 10 cases), and
-   the bridge jobs' kNN, scan and sort (scan and sort byte-identical; knn and knngraph merged into one
-   template with `excludeSelf`). The four jobs import the module at `inputs.sha` (default `main`).
-   Five exact-reference cases in `tests/retrieval_ops.js`. tail.js's encode, query prep, LUT scan and
-   colsum stay in tail.js: they are remex-format specific and have one user.
-   `leaf-gpu.js` is retired. `leaf-wasm/web/leaf-engine.js` maps leaf.js's int8 file onto ettin-native's
-   SmallEngine (q/k/v split by column, a zero type row) with one new kernel option, the `t8` int8
-   token table with an f32 scale per row. Against leaf-gpu.js on 24 sequences of 1 to 127 tokens the
-   minimum cosine is 0.9999999999988, against leaf.js 0.9999999999986 (SwiftShader). The int8 file is
-   not hosted anywhere a bridge job can fetch it, so the new path has no Mac timing of its own; the
-   same SmallEngine runs leaf-ir's t4 build at 3.8 ms on the Mac (ettin-native RESULTS) against
-   leaf-gpu.js's 5.0 ms (leaf-wasm RESULTS). The other five engines stay bit-identical (`engine_ab.mjs`).
-
-trm-doom and image-to-wgsl stay where they are until a second experiment needs one of their ops.
-
-### Generic engine (2026-10-26)
-
-Option B of the generic-engine design (2026-10-26): a block-level model spec, compile-time-specialized
-kernel templates with pluggable weight formats, and this shared runtime. Each phase ends with every
-ported model at parity and no Metal slowdown beyond 5% (EG2 cut 0.7 ms per short query, Ettin-17m 2.4 ms).
-
-1. **Shared runtime** (done): the common JS out of both engines; shaders and forward passes unchanged.
-   The EG2 cut, full EG2, Ettin and leaf-ir checks give the same cosines as before the move, to the
-   last digit; the rhq check passes.
-2. **Kernel templates and weight-format plugins**: one matmul with format snippets (MatMulNBits q4,
-   int8 per column, f32), one attention template (GQA, sliding window, fused-qkv strides, head dim
-   64 to 512), one norm (RMS and LayerNorm), shapes as WGSL constants instead of uniforms.
-3. **Model spec and buffer planner**: `model.json` per model replaces each hand-wired `_build`;
-   activation buffers reused by liveness.
-4. **ONNX importer and one verifier**: specs generated from the ONNX files plus a rule file per
-   model family; a NumPy interpreter of the spec replaces each `ref.py`, and parity reports the
-   first diverging named tensor.
-5. **Acceptance test**: a model none of the engines has run (TIPS S/14, or MobileCLIP-S0's image
-   tower for the live tagger), counted in lines of new code.
+The library grew in `_lib/wgsl/` of oaustegard/experiments from 2026-10-26 and moved here on 2026-12-16
+with its 20 commits of history (split from experiments at `4625759a`). [HISTORY.md](HISTORY.md) holds its
+plan and migration record from that repo, including the parity numbers for each engine as it moved onto the
+shared kernels.
