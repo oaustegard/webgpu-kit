@@ -2,8 +2,8 @@
 // the fallback for ops gpu.js leaves on the CPU, and the reference the WGSL kernels are checked
 // against. Constant subgraphs (weights behind DequantizeLinear and Cast, constant shape arithmetic)
 // are folded once at load. Models from opset 11 up load. An op outside OPS fails at load; an attribute
-// an op does not implement (auto_pad, pooling dilations, Resize modes other than nearest-asymmetric-
-// floor) fails when it runs.
+// an op does not implement (auto_pad SAME_UPPER or SAME_LOWER, pooling dilations, Resize modes other
+// than nearest-asymmetric-floor) fails when it runs.
 //
 //   const g = Graph.fromBytes(bytes);
 //   const out = g.run({ x: { dtype: "f32", dims: [1, 1, H, W], data } });   // {name: tensor}
@@ -218,7 +218,7 @@ export function sliceParams(x, starts, ends, axes, steps) {
 // the attributes conv and pool do not implement: fail rather than compute something else
 export function convUnsupported(at, rank, pool = false) {
   if (rank !== 4 && (pool || rank !== 3)) return `${rank - 2}-D ${pool ? "pooling" : "convolution"}`;
-  if (at.auto_pad && at.auto_pad !== "NOTSET") return `auto_pad ${at.auto_pad}`;
+  if (at.auto_pad && at.auto_pad !== "NOTSET" && at.auto_pad !== "VALID") return `auto_pad ${at.auto_pad}`; // VALID: no padding
   if (pool && at.dilations && at.dilations.some((d) => d !== 1)) return `pooling dilations ${at.dilations}`;
   return null;
 }

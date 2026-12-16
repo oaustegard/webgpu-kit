@@ -45,7 +45,7 @@ function makeCases(seed = 1) {
     const outputs = outs ?? { y: out };
     cases.push({ name, opset, feeds, inits, nodes: [node(op, inputs, Object.keys(outputs), attrs)], outputs, cpuOps, throws });
   };
-  const graph = (name, { feeds, inits = {}, nodes, outputs, opset = 17, cpuOps = 0 }) => cases.push({ name, opset, feeds, inits, nodes, outputs, cpuOps, throws: null });
+  const graph = (name, { feeds, inits = {}, nodes, outputs, opset = 17, cpuOps = 0, uploadFeeds = true }) => cases.push({ name, opset, feeds, inits, nodes, outputs, cpuOps, uploadFeeds, throws: null });
 
   const X = [2, 3, 17, 5];
   // ---- elementwise, one input
@@ -104,6 +104,7 @@ function makeCases(seed = 1) {
   one("Conv group 2", "Conv", { x: N([1, 4, 8, 8]) }, { inits: { w: N([6, 2, 3, 3], 0.3), b: N([6]) }, attrs: { group: 2, pads: [1, 1, 1, 1] } });
   one("Conv depthwise", "Conv", { x: N([2, 4, 7, 9]) }, { inits: { w: N([4, 1, 3, 3], 0.3) }, attrs: { group: 4, pads: [1, 1, 1, 1] } });
   one("Conv 1-D stride 2", "Conv", { x: N([2, 3, 20]) }, { inits: { w: N([5, 3, 5], 0.3), b: N([5]) }, attrs: { strides: [2], pads: [2, 2] } });
+  one("Conv auto_pad VALID", "Conv", { x: N([1, 3, 8, 8]) }, { inits: { w: N([4, 3, 3, 3], 0.3) }, attrs: { auto_pad: "VALID" } });
   one("Conv auto_pad raises", "Conv", { x: N([1, 3, 8, 8]) }, { inits: { w: N([4, 3, 3, 3]) }, attrs: { auto_pad: "SAME_UPPER" }, throws: /auto_pad/ });
   one("MaxPool 3x3 stride 2 pad 1", "MaxPool", { x: N([1, 3, 9, 10]) }, { attrs: { kernel_shape: [3, 3], strides: [2, 2], pads: [1, 1, 1, 1] } });
   one("MaxPool ceil_mode", "MaxPool", { x: N([1, 2, 8, 8]) }, { attrs: { kernel_shape: [3, 3], strides: [2, 2], ceil_mode: 1 } });
@@ -129,6 +130,8 @@ function makeCases(seed = 1) {
   one("ReduceSum long row", "ReduceSum", { x: N([4, 700]) }, { inits: { ax: I([1], [1]) }, opset: 13 });
   one("ReduceMax middle axis short", "ReduceMax", { x: N(R) }, { attrs: { axes: [1] } });
   one("ReduceMax middle axis long", "ReduceMax", { x: N([2, 500, 3]) }, { attrs: { axes: [1] } });
+  one("ReduceSum noop_with_empty_axes (CPU)", "ReduceSum", { x: N(R) }, { attrs: { noop_with_empty_axes: 1 }, opset: 18, cpuOps: 1 });
+  one("ReduceSum empty axes input (CPU)", "ReduceSum", { x: N(R) }, { inits: { ax: I([0], []) }, opset: 18, cpuOps: 1 });
   one("ReduceSum non-contiguous axes (CPU)", "ReduceSum", { x: N(R) }, { inits: { ax: I([2], [0, 2]) }, opset: 13, cpuOps: 1 });
   one("ArgMax long row keepdims 0", "ArgMax", { x: N([4, 200, 3]) }, { attrs: { axis: 1, keepdims: 0 }, out: "i64" });
   one("ArgMax last axis", "ArgMax", { x: N([5, 9]) }, { attrs: { axis: -1 }, out: "i64" });
@@ -166,6 +169,11 @@ function makeCases(seed = 1) {
       node("ConstantOfShape", ["s"], ["half"], { value: { t: { dtype: "f32", dims: [1], data: Float32Array.of(0.5) } } }),
       node("Identity", ["x"], ["xi"]), node("Mul", ["xi", "half"], ["xh"]), node("Add", ["xh", "mf"], ["y"])],
     outputs: { y: "f32", md: "i64" }, cpuOps: 6,
+  });
+  graph("feeds left on the CPU until Conv uploads them", {
+    feeds: { x: N([1, 3, 9, 9]), unused: N([4]) }, inits: { w: N([4, 3, 3, 3], 0.3), b: N([4]) },
+    nodes: [node("Conv", ["x", "w", "b"], ["c"], { pads: [1, 1, 1, 1] }), node("Relu", ["c"], ["y"])],
+    outputs: { y: "f32" }, uploadFeeds: false,
   });
   graph("MLP block with erf GELU and LayerNorm", {
     feeds: { x: N([2, 9, 32]) },
@@ -229,7 +237,7 @@ export async function runOnnxOps(device, { only = "", tol = 1e-4, log = () => {}
     let row = { name, op: c.nodes.map((n) => n.op).join(" ") };
     try {
       const g = Graph.fromBytes(caseModel(c));
-      const r = new GpuGraph(gpu, g);
+      const r = new GpuGraph(gpu, g, { uploadFeeds: c.uploadFeeds ?? true });
       if (c.throws) {
         const [e1, e2] = await Promise.all([Promise.resolve().then(() => g.run(c.feeds)).then(() => null, (e) => e), r.run(c.feeds).then(() => null, (e) => e)]);
         const ok = (e) => e && c.throws.test(e.message);

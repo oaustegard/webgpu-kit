@@ -674,7 +674,8 @@ export class GpuGraph {
     if ((op === "ReduceMean" || op === "ReduceSum" || op === "ReduceMax") && isG(f)) {
       const axesT = ins[1];
       let axes = axesT ? ints(axesT) : A.axes ? [...A.axes] : f.dims.map((_, i) => i);
-      if (!axes.length) return null; // an empty axes input: all axes, or none with noop_with_empty_axes
+      // no axes: all of them, or none with noop_with_empty_axes; both forms run on the CPU
+      if (!axes.length || (A.noop_with_empty_axes && !(axesT && size(axesT.dims)) && !A.axes)) return null;
       axes = axes.map((a) => axisOf(a, f.dims.length)).sort((p, q) => p - q);
       const r = f.dims.length;
       const contiguous = axes.every((a, i) => i === 0 || a === axes[i - 1] + 1);
@@ -772,14 +773,15 @@ export class GpuGraph {
     const v = new Map(g.consts);
     // reference counts of GPU buffers: how many live values point at each owner
     const ownerUses = new Map();
+    const keep = new Set(want);
     for (const [k, t] of Object.entries(feeds)) {
-      if (this.uploadFeeds && !isG(t) && (t.dtype === "f32" || t.dtype === "bool")) {
+      // a feed no node reads and no caller wants is not uploaded (nothing would release it)
+      if (this.uploadFeeds && !isG(t) && (t.dtype === "f32" || t.dtype === "bool") && (g.lastUse.has(k) || keep.has(k))) {
         const u = this.up(t);
         ownerUses.set(u.owner, 1);
         v.set(k, u);
       } else v.set(k, t);
     }
-    const keep = new Set(want);
     const release = (name) => {
       const t = v.get(name);
       if (!isG(t) || t.owner.refs === Infinity) return;
