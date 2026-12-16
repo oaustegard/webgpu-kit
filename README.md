@@ -8,7 +8,8 @@ is where the speed comes from: the 4-layer EmbeddingGemma 2 query encoder runs i
 query on a Mac (Apple GPU, Metal 3) against 4.9 ms in onnxruntime-web. The ONNX executor in `onnx/`
 runs an exported `.onnx` file as it stands, node by node: 59 ops, the float ones as WGSL kernels that
 take their shapes at dispatch, so one compiled kernel serves inputs of every size. Datalab's Indra
-Tiny OCR models run on it.
+Tiny OCR models run on it: its text recognizer reads a batch of 16 line images 400 pixels wide in 37 ms
+on a Mac (Apple GPU, Metal 3, Chrome 158). `onnx/` is in releases from v0.2.0.
 
 Plain ES modules, no build step, no dependencies. Every kernel has a parity case, run headless on every
 push: the engine ops against a float64 reference, the ONNX kernels against the ONNX CPU executor, which
@@ -71,9 +72,10 @@ const data = new Float32Array(1 * 3 * 224 * 224);                               
 const out = await r.run({ x: { dtype: "f32", dims: [1, 3, 224, 224], data } });   // { [output name]: tensor }
 ```
 
-`g.run(feeds)` returns the same outputs from the CPU executor. A tensor is `{ dtype, dims, data }`:
+Feeds are keyed by the model's input names. `g.run(feeds)` returns the same outputs from the CPU
+executor, synchronously. A tensor is `{ dtype, dims, data }`:
 `"f32"` with a `Float32Array`, `"i64"` with a `Float64Array` (integers, exact to 2^53) or `"bool"` with a
-`Uint8Array`. `run(feeds, names)` returns the values named instead of the declared outputs, and
+`Uint8Array`. On either executor, `run(feeds, names)` returns the values named instead of the declared outputs, and
 `g.append(nodes)` adds nodes after the model's own, in the parsed form `{ op, inputs, outputs, attrs }`.
 Indra Tiny appends Softmax and ReduceMax to its text recognizer, so a run reads back one probability
 per frame where the model's output has 1,698 logits.
@@ -93,8 +95,9 @@ On the GPU, the forms of an op that have no kernel run on the CPU, their GPU inp
 integer inputs, Gemm with `alpha`, `beta` or `transA`, Slice with a negative step, reduction axes that
 are not contiguous, ArgMax with `select_last_index`. After a run, `r.stats` counts `cpuOps`, `reads`
 and `dispatches`. Float and bool feeds are uploaded when a run starts (`{ uploadFeeds: false }` in the
-constructor leaves them on the CPU until an op uploads them), weights on first use, where they stay.
-Every tensor on the device is float32, so an int8 or int4 weight takes 4 or 8 times its file size there.
+constructor leaves them on the CPU until an op uploads them, which saves a round trip for an input that
+only integer or shape arithmetic reads), weights on first use, where they stay. Every tensor on the
+device, bool included, is float32, so an int8 or int4 weight takes 4 or 8 times its file size there.
 A model with a tensor over 128 MiB needs `maxStorageBufferBindingSize` and `maxBufferSize` raised
 from WebGPU's defaults: request the adapter's own limits in `requestDevice`.
 
@@ -178,11 +181,11 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   exactly, and each case fixes how many of its ops may run on the CPU, so a kernel cannot pass by being
   skipped; one case runs with `uploadFeeds: false`. Three cases check that both executors refuse
   attributes they do not implement. `check_onnx_ort.mjs` holds the CPU executor to onnxruntime-node on
-  the other 99 cases at the same tolerance (the worst is 3.8e-7) and fails if an op in `OPS` has no case.
+  the 99 cases that compute an output, at the same tolerance (the worst is 3.8e-7) and fails if an op in `OPS` has no case.
 - **Retrieval** (5 cases): kNN in f32 and as a self-excluding graph, multi-pass top-k, a three-level scan
   and the radix sort, against exact references.
 
-SwiftShader's correctness counts and its timings do not. On a real GPU the same cases are timed per op by
+A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in
 `tests/results/`.
 
