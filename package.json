@@ -1,6 +1,6 @@
 {
   "name": "webgpu-kit",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Shape-specialized WGSL kernels, a small WebGPU runtime for hand-written model engines, and an ONNX graph executor on WebGPU, for the browser",
   "type": "module",
   "private": true,
@@ -16,7 +16,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node tests/check_ops.mjs && node tests/check_onnx_ort.mjs && python3 -m unittest discover -s tests -p 'test_*.py'"
+    "test": "node tests/check_pool.mjs && node tests/check_ops.mjs && node tests/check_onnx_ort.mjs && python3 -m unittest discover -s tests -p 'test_*.py'"
   },
   "devDependencies": {
     "onnxruntime-node": "1.31.1",

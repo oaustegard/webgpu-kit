@@ -24,7 +24,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `train/spec.js`, `train/kernels.js`, `train/nce.js` | training kernels in the trainers' spec format (named uniforms and bindings, dynamic uniform offsets) and `SpecRunner`, the dispatch runner both trainers extend: LoRA and full-weight forward and backward passes, AdamW, the cosine and InfoNCE losses |
 | `onnx/onnx.js` | `parseModel`: reads a `.onnx` file (protobuf) into nodes, attributes, initializers, inputs, outputs, opset and metadata; float32, float16, int64, int32, int8, uint8, int4, uint4 and bool tensors; tensors stored as external data are refused |
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 59 ops |
-| `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers pooled and reused across runs |
+| `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers pooled and reused across runs, the pool capped at `POOL_LIMIT` (32 MB, `new Gpu(device, { poolLimit })`): past it the pass is submitted and the pool emptied, so inputs of varying shape do not grow it; unnamed uploads and a failed run's intermediates are destroyed when the run ends |
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `SCAN` + `planScan` (exclusive prefix sum), `radixWGSL` + `planSort` (LSD radix sort, needs 17 KB of workgroup memory) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
@@ -108,10 +108,10 @@ Pages are static files, so the library reaches a page in one of two ways. Both p
 **Default: vendor a pinned copy into the page's directory.**
 
 ```sh
-curl -sSfL https://raw.githubusercontent.com/oaustegard/webgpu-kit/v0.2.0/vendor.py \
-  | python3 - path/to/page/webgpu-kit --version v0.2.0
+curl -sSfL https://raw.githubusercontent.com/oaustegard/webgpu-kit/v0.2.1/vendor.py \
+  | python3 - path/to/page/webgpu-kit --version v0.2.1
 # or, from a checkout of this repo sitting on the tag:
-python3 vendor.py path/to/page/webgpu-kit --version v0.2.0
+python3 vendor.py path/to/page/webgpu-kit --version v0.2.1
 ```
 
 The page's code then imports `./webgpu-kit/runtime.js`, `./webgpu-kit/kernels.js` and so on. The copy keeps the
@@ -140,8 +140,8 @@ Why this is the default:
 lives outside a repo:
 
 ```js
-import { SeqEngine } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.2.0/runtime.js";
-import { KERNELS, matmul } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.2.0/kernels.js";
+import { SeqEngine } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.2.1/runtime.js";
+import { KERNELS, matmul } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-kit@v0.2.1/kernels.js";
 ```
 
 Always a tag or a full commit sha, never `@main`: jsDelivr caches a branch for hours, so `@main` can serve
