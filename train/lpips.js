@@ -8,11 +8,11 @@
 //   lconv_dx    DX [+]= gather of DY * [Y > 0 when relu] through the flipped taps (stride-aware)
 //   mpool       3x3 stride 2 maxpool, no padding; IDX = flat index (y*Win+x) of the first maximum in the plane
 //   mpool_dx    DX [+]= the DY whose window's argmax is this element (gather over the overlapping windows)
-//   lp_scale    ScalingLayer (X - shift) / scale per channel (bwd: DX = DY / scale)
+//   lp_scale    ScalingLayer (X - shift) / scale per channel (bwd: DX = DY / scale; clamp = 1: of clamp(X, -1, 1))
 //   lp_norm     per-pixel Y = X / (sqrt(sum_c X^2) + 1e-10); lp_norm_dx its backward
 //   lp_lin      OUT[n] [+]= mean_pix sum_c w_c (F0 - F1)^2 (w at PRM[wOff + c]); lp_lin_dx: gradient w.r.t. F0
 //               (sgn = -1 for F1), scaled by the upstream gradient GL[n]
-//   clamp_dx    DX = DY where -1 <= X <= 1, else 0
+//   clamp_dx    DX [+]= DY where -1 <= X <= 1, else 0
 // The LPIPS value is the sum of lp_lin over the five layers relu1..relu5 (acc = 1 after the first).
 
 import { REDUCE, grid } from "./spec.js";
@@ -116,12 +116,13 @@ export function lpipsKernels() {
   if (p.acc == 1u) { a = a + DX[i]; }
   DX[i] = a;` };
 
-  K.lp_scale = { u: ["N", "HW", "bwd"], wg: 64, b: [["X", "r", "f32"], ["Y", "rw", "f32"]], pre: `
+  K.lp_scale = { u: ["N", "HW", "bwd", "clamp"], wg: 64, b: [["X", "r", "f32"], ["Y", "rw", "f32"]], pre: `
 const SHIFT = array<f32, 3>(${LP_SHIFT.map((v) => v.toFixed(3)).join(", ")});
 const SCALE = array<f32, 3>(${LP_SCALE.map((v) => v.toFixed(3)).join(", ")});`, body: `${IDX}
   if (i >= p.N * 3u * p.HW) { return; }
   let c = (i / p.HW) % 3u;
-  Y[i] = select((X[i] - SHIFT[c]) / SCALE[c], X[i] / SCALE[c], p.bwd == 1u);` };
+  let v = select(X[i], clamp(X[i], -1.0, 1.0), p.clamp == 1u);
+  Y[i] = select((v - SHIFT[c]) / SCALE[c], X[i] / SCALE[c], p.bwd == 1u);` };
 
   K.lp_norm = { u: ["N", "C", "HW"], wg: 64, b: [["X", "r", "f32"], ["Y", "rw", "f32"]], body: `${IDX}
   if (i >= p.N * p.HW) { return; }
@@ -174,9 +175,11 @@ const SCALE = array<f32, 3>(${LP_SCALE.map((v) => v.toFixed(3)).join(", ")});`, 
   if (p.acc == 1u) { g = g + DF[i]; }
   DF[i] = g;` };
 
-  K.clamp_dx = { u: ["n"], wg: 64, b: [["X", "r", "f32"], ["DY", "r", "f32"], ["DX", "rw", "f32"]], body: `${IDX}
+  K.clamp_dx = { u: ["n", "acc"], wg: 64, b: [["X", "r", "f32"], ["DY", "r", "f32"], ["DX", "rw", "f32"]], body: `${IDX}
   if (i >= p.n) { return; }
-  DX[i] = select(0.0, DY[i], X[i] >= -1.0 && X[i] <= 1.0);` };
+  var g = select(0.0, DY[i], X[i] >= -1.0 && X[i] <= 1.0);
+  if (p.acc == 1u) { g = g + DX[i]; }
+  DX[i] = g;` };
   return K;
 }
 
@@ -203,9 +206,9 @@ export function recordMpoolDx(tr, s, { DY, IDX, DX }) {
   const v = { ...s, Hout: poolOut(s.Hin), Wout: poolOut(s.Win), acc: s.acc ?? 0 };
   tr.op("mpool_dx", [DY, IDX, DX], v, g64(v.N * v.C * v.Hin * v.Win));
 }
-export function recordLpScale(tr, s, { X, Y }) { tr.op("lp_scale", [X, Y], { N: s.N, HW: s.HW, bwd: s.bwd ?? 0 }, g64(s.N * 3 * s.HW)); }
+export function recordLpScale(tr, s, { X, Y }) { tr.op("lp_scale", [X, Y], { N: s.N, HW: s.HW, bwd: s.bwd ?? 0, clamp: s.clamp ?? 0 }, g64(s.N * 3 * s.HW)); }
 export function recordLpNorm(tr, s, { X, Y }) { tr.op("lp_norm", [X, Y], s, g64(s.N * s.HW)); }
 export function recordLpNormDx(tr, s, { X, DY, DX }) { tr.op("lp_norm_dx", [X, DY, DX], { acc: 0, ...s }, g64(s.N * s.HW)); }
 export function recordLpLin(tr, s, { F0, F1, PRM, OUT }) { tr.op("lp_lin", [F0, F1, PRM, OUT], { acc: 0, ...s }, s.N); }
 export function recordLpLinDx(tr, s, { F0, F1, PRM, GL, DF }) { tr.op("lp_lin_dx", [F0, F1, PRM, GL, DF], { sgn: 1, acc: 0, ...s }, g64(s.N * s.C * s.HW)); }
-export function recordClampDx(tr, n, { X, DY, DX }) { tr.op("clamp_dx", [X, DY, DX], { n }, g64(n)); }
+export function recordClampDx(tr, n, { X, DY, DX }, acc = 0) { tr.op("clamp_dx", [X, DY, DX], { n, acc }, g64(n)); }

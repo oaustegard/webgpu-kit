@@ -166,6 +166,13 @@ const scaleCase = (N, HW) => ({ name: `lpips scaling layer ${N}x3x${HW}`, op: "l
   recordLpScale(rn, { N, HW, bwd: 1 }, { X: bD, Y: bDX });
   return [["Y", await rn.read(bY), scaleRef(s.X, N, HW)], ["dX", await rn.read(bDX), fd((z) => scaleRef(z.X, N, HW), s, "X", DY)]];
 } });
+// the forward with clamp = 1 is the scaling layer of clamp(X, -1, 1) (inputs reach past +-1 so the clamp bites)
+const scaleClampCase = (N, HW) => ({ name: `lpips scaling layer clamp ${N}x3x${HW}`, op: "lpips_scale", async run(rn, r) {
+  const X = f64(randn(r, N * 3 * HW, 1.2));
+  const bX = rn.buf("X", X.length, f32(X)), bY = rn.buf("Y", X.length);
+  recordLpScale(rn, { N, HW, clamp: 1 }, { X: bX, Y: bY });
+  return [["Y", await rn.read(bY), scaleRef(X.map((v) => Math.min(1, Math.max(-1, v))), N, HW)]];
+} });
 const normCase = (N, C, HW, acc) => ({ name: `lpips unit-norm ${N}x${C}x${HW}${acc ? " acc" : ""}`, op: "lpips_norm", async run(rn, r) {
   const s = { X: f64(randn(r, N * C * HW)) }, DY = f64(randn(r, s.X.length)), pre = f64(randn(r, s.X.length));
   const bX = rn.buf("X", s.X.length, f32(s.X)), bY = rn.buf("Y", s.X.length), bD = rn.buf("DY", s.X.length, f32(DY)), bDX = rn.buf("DX", s.X.length, acc ? f32(pre) : null);
@@ -188,11 +195,12 @@ const linCase = (N, C, HW, acc) => ({ name: `lpips lin layer ${N}x${C}x${HW}${ac
   void R;
   return [["OUT", await rn.read(bO), val], ["dF0 (acc)", await rn.read(bD0), ft("F0").map((v, i) => v + pre[i])], ["dF1 (sgn -1)", await rn.read(bD1), ft("F1")]];
 } });
-const clampCase = (n) => ({ name: `lpips clamp dx n${n}`, op: "lpips_clamp", async run(rn, r) {
-  const s = { X: f64(randn(r, n, 1.2)) }, DY = f64(randn(r, n));
-  const bX = rn.buf("X", n, f32(s.X)), bD = rn.buf("DY", n, f32(DY)), bDX = rn.buf("DX", n);
-  recordClampDx(rn, n, { X: bX, DY: bD, DX: bDX });
-  return [["dX", await rn.read(bDX), fd((z) => z.X.map((v) => Math.min(1, Math.max(-1, v))), s, "X", DY)]];
+const clampCase = (n, acc = 0) => ({ name: `lpips clamp dx n${n}${acc ? " acc" : ""}`, op: "lpips_clamp", async run(rn, r) {
+  const s = { X: f64(randn(r, n, 1.2)) }, DY = f64(randn(r, n)), pre = f64(randn(r, n));
+  const bX = rn.buf("X", n, f32(s.X)), bD = rn.buf("DY", n, f32(DY)), bDX = rn.buf("DX", n, acc ? f32(pre) : null);
+  recordClampDx(rn, n, { X: bX, DY: bD, DX: bDX }, acc);
+  const dX = fd((z) => z.X.map((v) => Math.min(1, Math.max(-1, v))), s, "X", DY);
+  return [["dX", await rn.read(bDX), acc ? dX.map((v, i) => v + pre[i]) : dX]];
 } });
 
 // AlexNet features as used by lpips: [Cin, Cout, K, stride, pad, pool before]
@@ -300,11 +308,13 @@ export const lpipsCases = [
   poolCase(2, 3, 15, 13),
   poolCase(1, 5, 8, 8),
   scaleCase(2, 37),
+  scaleClampCase(2, 37),
   normCase(2, 16, 21, 0),
   normCase(1, 64, 9, 1),
   linCase(2, 12, 21, 0),
   linCase(2, 40, 300, 1),
   clampCase(500),
+  clampCase(500, 1),
   compositeCase(1, 64),
 ];
 
