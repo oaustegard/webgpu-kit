@@ -44,11 +44,12 @@ const out = await page.evaluate(async ([only, reps]) => {
   const { runTrainOps } = await import("/tests/train_ops.js");
   const { runConvOps } = await import("/tests/conv_ops.js");
   const { runLpipsOps } = await import("/tests/lpips_ops.js");
+  const { runMpganOps } = await import("/tests/mpgan_ops.js");
   const { runConvNormOps } = await import("/tests/convnorm_ops.js");
   const { runRetrievalOps } = await import("/tests/retrieval_ops.js");
   const { runOnnxOps } = await import("/tests/onnx_ops.js");
   const info = adapter.info ?? {}, log = (m) => console.log(m);
-  const results = [...await runOps(device, { only, reps, log }), ...await runTrainOps(device, { only, log }), ...await runConvOps(device, { only, log }), ...await runConvNormOps(device, { only, log }), ...await runLpipsOps(device, { only, log }), ...await runRetrievalOps(device, { only, log }), ...await runOnnxOps(device, { only, log })];
+  const results = [...await runOps(device, { only, reps, log }), ...await runTrainOps(device, { only, log }), ...await runConvOps(device, { only, log }), ...await runConvNormOps(device, { only, log }), ...await runLpipsOps(device, { only, log }), ...await runMpganOps(device, { only, log }), ...await runRetrievalOps(device, { only, log }), ...await runOnnxOps(device, { only, log })];
   return { device: `${info.vendor} ${info.architecture} ${info.description}`.trim(), results };
 }, [only, reps]);
 await browser.close();
