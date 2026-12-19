@@ -2,6 +2,17 @@
 
 The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/oaustegard/experiments) from 2026-10-26 to 2026-11-25 and moved here on 2026-12-16 with its history (`git log` reaches back to the first commit). This is the plan and migration record from its README there, unchanged. Paths are paths in that repo: `_lib/wgsl/` is this repo's root, and an experiment directory such as `eg2-wgsl-engine/` is in the experiments repo.
 
+## Releases
+
+### v0.3.0 (2026-12-19)
+
+Minor release. Adds conv-net training kernels for a WGSL trainer: `train/conv.js` (conv1 and conv3 forward,
+input gradient and weight gradient, with the optional 2x upsample, residual add and bias) and
+`train/convnorm.js` (GroupNorm stats and backward with the SiLU fused, up2 and its backward, L1 loss, psum,
+ema, sqdiff, image load, PCG noise and blur3). Both are vendored by `vendor.py`. Existing outputs are
+unchanged: the new modules add kernels and leave every shader and reference in the earlier modules as it was.
+Parity cases for the new kernels are in `tests/conv_ops.js` and `tests/convnorm_ops.js`.
+
 ## Plan (as of 2026-11-25)
 
 ### Kernel library (2026-11-07)

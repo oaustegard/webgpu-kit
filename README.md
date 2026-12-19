@@ -22,6 +22,8 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `runtime.js` | `SeqEngine` base class: uniform layout (`HEADER`), weight readers (`BYTE`), shader compilation, one static uniform and bind group per dispatch, packed variable-length batches, whole-file upload with binding windows, aligned per-tensor upload, `embed` / `embedTo` / `probe` / `destroy` |
 | `kernels.js` | block templates and their recording helpers: `matmul` (weight formats q4 MatMulNBits, int8 per column, f32, each a WGSL snippet for one k-block inside a common loop and epilogue: a scalar multiplier `alpha`, column scale, bias, GELU, accumulate), `norm` (RMS or LayerNorm, residual before or after, layer scalar), `attention` (grouped-query, sliding window, separate or fused qkv, head dim up to 512), `pool`, `l2`, `attentionLong` and `gather` (sequences to 1,024 tokens), `embed` (token tables stored as t4, 4-bit, or t3, 3-bit, each with an fp16 scale per 32 values), `ropeTable` and `rope`, `gated` (gelu, gelu_tanh, silu); the MoE ops `route` (top-2 of up to 8 experts into per-expert row lists), `expertMatmul` (grouped f32 matmul over the routed rows, 64 x 64 tiled or 8-row), `matmulTiled` (the same tiled kernel over all tokens), `combine` (gate-weighted sum into the residual) and `l2tok` (L2-normalize each token's vector) |
 | `train/spec.js`, `train/kernels.js`, `train/nce.js` | training kernels in the trainers' spec format (named uniforms and bindings, dynamic uniform offsets) and `SpecRunner`, the dispatch runner both trainers extend: LoRA and full-weight forward and backward passes, AdamW, the cosine and InfoNCE losses |
+| `train/conv.js` | conv-net training kernels: `conv1` and `conv3` forward (optional fused upsample, residual add with a shift, bias, accumulate), their input-gradient `conv1_dx` / `conv3_dx` and weight-gradient `conv1_dw` / `conv3_dw` (split-K partials, summed by `sumz`); the recorders `recordConv`, `recordConvDx`, `recordConvDw`, and the grid helpers `convGrid` and `convDwParts` |
+| `train/convnorm.js` | GroupNorm `gn_stats`, `gn_bwd_red`, `gn_bwd_dx` and `gn_pgrad` (with the SiLU fused in), `up2` and `up2_bwd` (nearest 2x and its backward), `l1_loss`, `psum`, `ema`, `sqdiff_img` (holdout error), `img_load`, the PCG noise kernel with its JS mirror `pcg` / `noiseG`, and `blur3`; `convNormKernels()` returns their specs |
 | `onnx/onnx.js` | `parseModel`: reads a `.onnx` file (protobuf) into nodes, attributes, initializers, inputs, outputs, opset and metadata; float32, float16, int64, int32, int8, uint8, int4, uint4 and bool tensors; tensors stored as external data are refused |
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 59 ops |
 | `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers kept in a pool for reuse across runs, up to `POOL_LIMIT` (32 MB). `new GpuGraph(device, graph)` takes a `GPUDevice` or a `Gpu`, the wrapper that owns the pipelines and the pool; `new Gpu(device, { poolLimit })` sets another limit |
@@ -159,8 +161,8 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js` and
-`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 167 cases, about 30 s on a
-4-core Linux container. `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
+`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 203 cases, about 30 s on a
+4-core Linux container. The conv-net training cases (`tests/conv_ops.js`, `tests/convnorm_ops.js`) are in the same run. `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
 
 - **Ops** (44 cases): each matmul format with bias, GELU, accumulate and alpha; RMS and LayerNorm in all
@@ -172,6 +174,16 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
 - **Training kernels** (16 cases covering all 35 kernels): each forward kernel against a float64 reference,
   each backward kernel against central finite differences of that reference. The worst is 6.6e-6 (the
   AdamW step), the gradients 5e-7 or better.
+- **Conv-net training kernels** (36 cases, `tests/conv_ops.js` and `tests/convnorm_ops.js`): conv forward,
+  input gradient and weight gradient over the upsampling, residual, bias and accumulate options and kernel
+  sizes 1 and 3; GroupNorm stats and backward with the SiLU fused, at 1, 2 and 4 channels per group, in
+  both accumulate modes; up2 and its backward; L1, psum, ema, sqdiff, image load, the PCG noise and blur3,
+  against float64 references. The worst relative error on SwiftShader is 3.3e-7 for the conv kernels,
+  2.8e-7 for GroupNorm and 1.2e-7 for the data kernels.
+- **Mac result:** 36 of 36 conv-net parity cases pass on an Apple M-series Mac (Chrome 159), and the
+  per-kernel timings at a 64-to-256 upsampler's shapes project to 215 ms per training step at batch 16 for
+  a ~1M-parameter network (forward, backward and loss; Adam and EMA not counted). This is a projection from
+  kernel timings, not a measured training run.
 - **ONNX** (102 cases): every op in `onnx/graph.js`'s `OPS`, each in a one-node graph that
   `tests/onnx_build.js` encodes in memory, or in a short chain: weights folded at load (DequantizeLinear
   per tensor, per axis and int4 blocked; float16 through Cast), integer shape arithmetic around a GPU
