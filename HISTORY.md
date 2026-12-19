@@ -4,6 +4,14 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.4.0 (2026-12-19)
+
+Minor release. Adds `train/lpips.js`, LPIPS (AlexNet, lpips v0.1) as a loss with input gradients for a frozen
+network, and `train/mpgan.js`, the layers of a magnitude-preserving discriminator (weight normalisation and
+its backward, renormalisation, MP leaky ReLU and sum, pooling, a dense layer, softplus losses, a
+finite-difference R1 penalty and the logit gain), both for wgsl-conv-train's browser GAN upsampler. Parity
+cases in `tests/lpips_ops.js` (19) and `tests/mpgan_ops.js` (57). No existing output changes.
+
 ### v0.3.0 (2026-12-19)
 
 Minor release. Adds conv-net training kernels for a WGSL trainer: `train/conv.js` (conv1 and conv3 forward,

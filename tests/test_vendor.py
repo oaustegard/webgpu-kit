@@ -32,6 +32,8 @@ class Vendor(unittest.TestCase):
         self.assertEqual(vendor.closure(["train/kernels.js"], FILES), ["train/spec.js", "train/kernels.js", "train/nce.js"])
         self.assertEqual(vendor.closure(["train/convnorm.js"], FILES), ["train/spec.js", "train/convnorm.js"])
         self.assertEqual(vendor.closure(["train/conv.js"], FILES), ["train/conv.js"])
+        self.assertEqual(vendor.closure(["train/lpips.js"], FILES), ["train/spec.js", "train/lpips.js"])
+        self.assertEqual(vendor.closure(["train/mpgan.js"], FILES), ["train/spec.js", "train/mpgan.js"])
         self.assertEqual(vendor.closure(["onnx/gpu.js"], FILES), ["onnx/onnx.js", "onnx/graph.js", "onnx/gpu.js"])
         self.assertEqual(vendor.closure(["onnx/graph.js"], FILES), ["onnx/onnx.js", "onnx/graph.js"])
         self.assertEqual(vendor.closure(None, FILES), vendor.MODULES)
