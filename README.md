@@ -26,7 +26,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `train/convnorm.js` | GroupNorm `gn_stats`, `gn_bwd_red`, `gn_bwd_dx` and `gn_pgrad` (with the SiLU fused in), `up2` and `up2_bwd` (nearest 2x and its backward), `l1_loss`, `psum`, `ema`, `sqdiff_img` (holdout error), `img_load`, the PCG noise kernel with its JS mirror `pcg` / `noiseG`, and `blur3`; `convNormKernels()` returns their specs |
 | `train/lpips.js` | LPIPS (AlexNet, lpips v0.1) as a training loss for a frozen network: `lconv` and `lconv_dx` (general kernel size, stride and padding, ReLU fused), `mpool` / `mpool_dx` (3×3 stride-2 max pool, argmax saved), `lp_scale` (the scaling layer, optional clamp to [-1, 1]), `lp_norm` / `lp_norm_dx` (per-pixel unit norm over channels), `lp_lin` / `lp_lin_dx` (the 1×1 non-negative layers and spatial mean), `clamp_dx`; input gradients only, no weight gradients |
 | `train/mpgan.js` | a magnitude-preserving discriminator's layers (EDM2 style), to run with `train/conv.js` convs: MP weight normalisation of kit-layout conv weights (`mpw_fwd`, `mpw_bwd`, and `mpw_renorm` for the forced post-update normalisation), `mp_lrelu`, `mp_sum`, `mp_pool2` (2×2 average times 2), a dense layer `mpd_fwd` / `mpd_dx` / `mpd_dw`, `mp_scale`, `mp_softplus` (non-saturating GAN losses), `mp_r1` (finite-difference R1 penalty) and the logit gain `mp_gain` / `mp_gain_bwd` |
-| `train/unet.js` | what training a diffusion U-Net needs beyond `train/kernels.js` (attention, matmul) and the conv kernels: stride-2 conv forward, input and weight gradients (`conv3s2*`), FiLM folded into the GroupNorm (a, b) pairs and its backward (`film`, `film_bwd`), the token layout for attention (`to_tok`, `from_tok`), upsample-and-concat and its backward (`cat_up`, `cat_bwd_a`, `cat_bwd_b`), `bias_add`, `colsum_g`, `silu_f`, `silu_bwd`, `mse_loss`, and `flow_mix` (a rectified-flow step's x_t and target in one pass) |
+| `train/unet.js` | what training a diffusion U-Net needs beyond `train/kernels.js` (attention, matmul) and the conv kernels: stride-2 conv forward, input and weight gradients (`conv3s2*`), FiLM folded into the GroupNorm (a, b) pairs and its backward (`film`, `film_bwd`), the token layout for attention (`to_tok`, `from_tok`), upsample-and-concat and its backward (`cat_up`, `cat_bwd_a`, `cat_bwd_b`), `bias_add`, `colsum_g`, `silu_f`, `silu_bwd`, `mse_loss`, `flow_mix` (a rectified-flow step's x_t and target in one pass), and `adamw_seg` (AdamW over an index range with its own learning rate) |
 | `onnx/onnx.js` | `parseModel`: reads a `.onnx` file (protobuf) into nodes, attributes, initializers, inputs, outputs, opset and metadata; float32, float16, int64, int32, int8, uint8, int4, uint4 and bool tensors; tensors stored as external data are refused |
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 59 ops |
 | `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers kept in a pool for reuse across runs, up to `POOL_LIMIT` (32 MB). `new GpuGraph(device, graph)` takes a `GPUDevice` or a `Gpu`, the wrapper that owns the pipelines and the pool; `new Gpu(device, { poolLimit })` sets another limit |
@@ -164,7 +164,7 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js` and
-`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 307 cases, about 30 s on a
+`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 310 cases, about 30 s on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -186,9 +186,10 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   2.8e-7 for GroupNorm and 1.2e-7 for the data kernels.
 - **LPIPS kernels** (19 cases, `tests/lpips_ops.js`): the AlexNet convs and their input gradients at kernel sizes 11, 5 and 3 with strides 4, 2 and 1, max pool and its gather backward, the scaling layer with and without the clamp, unit-norm, the linear layers, the clamp backward, and a composite LPIPS value and input gradient on a 64×64 pair, against float64 references; the worst is 4.2e-6 (the composite).
 - **MP discriminator kernels** (57 cases, `tests/mpgan_ops.js`): weight normalisation and its backward (checked against finite differences), renormalisation, mp_lrelu, mp_sum, the pool, the dense layer at 4096×256, the losses, R1, the gain, and two small end-to-end discriminators built with `train/conv.js`, comparing logits, the input gradient and every weight gradient; the worst is 1.9e-6.
-- **U-Net training kernels** (28 cases, `tests/unet_ops.js`): stride-2 conv and both its gradients (checked
+- **U-Net training kernels** (31 cases, `tests/unet_ops.js`): stride-2 conv and both its gradients (checked
   against finite differences), FiLM and its backward, the attention token layout, upsample-and-concat and its
-  backward, the elementwise and loss kernels, against float64 references; the worst is 3.2e-7.
+  backward, the elementwise and loss kernels, and range-limited AdamW (also against `adamw` itself), against
+  float64 references; the worst is 3.2e-7.
 - **Mac result:** every case in the four conv-net, LPIPS, discriminator and U-Net sets also passes on an Apple
   M-series Mac (Chrome 159), run through the gpu-bridge described below: worst 4.2e-6 (LPIPS), 2.0e-6
   (discriminator), 3.2e-7 (U-Net). Per-kernel timings at a 64-to-256 image upsampler's shapes project to 215 ms

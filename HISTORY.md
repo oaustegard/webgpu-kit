@@ -4,6 +4,12 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.7.0 (2026-12-20)
+
+Minor release. Adds `adamw_seg` to `train/unet.js`: AdamW over an index range with its own learning rate,
+sharing `adamw`'s clip norm and bias corrections, so a trainer can give one parameter block its own rate (the
+tag model's class-embedding rows, which start at zero). Three parity cases. No existing output changes.
+
 ### v0.6.0 (2026-12-20)
 
 Minor release. Adds `flow_mix` to `train/unet.js`: a rectified-flow training step's noised input and target in
