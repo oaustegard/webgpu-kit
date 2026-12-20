@@ -9,6 +9,7 @@
 //   const res = await runUnetOps(device, { only: "film" });   // [{ name, op, pass, rel, checks }]
 
 import { SpecRunner } from "../train/spec.js";
+import { kernels } from "../train/kernels.js";
 import { unetKernels, recordConv3s2, recordConv3s2Dx, recordConv3s2Dw, g256 } from "../train/unet.js";
 import { rng, randn } from "./ops.js";
 
@@ -199,6 +200,37 @@ const smallCases = [
   } },
 ];
 
+// adamw_seg: the range [lo, hi) of an AdamW step against a float64 reference (others untouched), and a full range against adamw itself.
+const segCase = (name, n, lo, hi, wd) => ({
+  name, op: "adamw_seg",
+  async run(rn, r) {
+    const o = { n, lo, hi, lr: 0.03, wd, b1: 0.9, b2: 0.99, eps: 1e-8, bc1: 1 - 0.9 ** 3, bc2s: Math.sqrt(1 - 0.99 ** 3), clip: 1 };
+    const P0 = randn(r, n), G = randn(r, n), M0 = randn(r, n, 0.1), V0 = randn(r, n, 0.1).map((v) => v * v);
+    const mk = (tag) => [rn.buf("P" + tag, n, P0), rn.buf("G" + tag, n, G), rn.buf("M" + tag, n, M0), rn.buf("V" + tag, n, V0)];
+    const [bP, bG, bM, bV] = mk("s"), bPART = rn.buf("PART", 2), bN = rn.buf("NRM", 1);
+    rn.op("sqsum", [bG, bPART], { n }, 2);
+    rn.op("norm", [bPART, bN], { n: 2 }, 1);
+    rn.op("adamw_seg", [bP, bG, bM, bV, bN], o, Math.ceil(n / 256));
+    const nrm = Math.sqrt(G.reduce((a, g) => a + g * g, 0)), cf = Math.min(1, o.clip / (nrm + 1e-6));
+    const rP = new Float64Array(n), rM = new Float64Array(n), rV = new Float64Array(n);
+    for (let e = 0; e < n; e++) {
+      if (e < lo || e >= hi) { rP[e] = P0[e]; rM[e] = M0[e]; rV[e] = V0[e]; continue; }
+      const g = G[e] * cf, w = P0[e] * (1 - o.lr * wd);
+      rM[e] = o.b1 * M0[e] + (1 - o.b1) * g;
+      rV[e] = o.b2 * V0[e] + (1 - o.b2) * g * g;
+      rP[e] = w - (o.lr / o.bc1) * rM[e] / (Math.sqrt(rV[e]) / o.bc2s + o.eps);
+    }
+    const out = [["P", await rn.read(bP), rP], ["M", await rn.read(bM), rM], ["V", await rn.read(bV), rV]];
+    if (lo === 0 && hi === n) {   // full range: the same as adamw with lrHead == lr
+      const [aP, aG, aM, aV] = mk("a");
+      rn.op("adamw", [aP, aG, aM, aV, bN], { n, headOff: n, lr: o.lr, lrHead: o.lr, wd, b1: o.b1, b2: o.b2, eps: o.eps, bc1: o.bc1, bc2s: o.bc2s, clip: 1 }, Math.ceil(n / 256));
+      const sP = await rn.read(bP), sM = await rn.read(bM), sV = await rn.read(bV);
+      out.push(["P vs adamw", sP, await rn.read(aP)], ["M vs adamw", sM, await rn.read(aM)], ["V vs adamw", sV, await rn.read(aV)]);
+    }
+    return out;
+  },
+});
+
 export const unetCases = [
   s2fwd({}), s2fwd({ hasB: 0, acc: 1, Cin: 33, Cout: 3 }), s2fwd({ N: 1, H: 4, W: 4 }),
   s2dx({}), s2dx({ acc: 1, Cin: 33, Cout: 3 }), s2dx({ N: 1, H: 4, W: 12 }),
@@ -208,6 +240,7 @@ export const unetCases = [
   tokCase(2, 8, 6, 8, 0, 8, 0, 0), tokCase(2, 8, 6, 24, 16, 16, 8, 0), tokCase(2, 5, 9, 15, 10, 12, 7, 1),
   catCase(2, 3, 4, 8, 6, 0, 0), catCase(2, 3, 4, 8, 6, 1, 0), catCase(2, 5, 2, 8, 8, 1, 1), catCase(1, 2, 3, 8, 4, 2, 1),
   ...smallCases,
+  segCase("adamw_seg full n700", 700, 0, 700, 0.01), segCase("adamw_seg mid n700", 700, 130, 389, 0), segCase("adamw_seg head n600", 600, 0, 20, 0.01),
 ];
 
 // opts: only (substring of case name or op), seed, tol (default 1e-4).
@@ -215,7 +248,9 @@ export async function runUnetOps(device, { only = "", seed = 1, tol = 1e-4, log 
   const sel = unetCases.filter((c) => !only || `unet ${c.name}`.includes(only) || c.op === only);
   if (!sel.length) return [];
   const rn = new SpecRunner(device);
-  await rn.compile(unetKernels());
+  const kk = kernels({ H: 64, NH: 1, D: 64, I: 64 }), kit = {};
+  for (const k of ["sqsum", "norm", "adamw"]) kit[k] = kk[k];     // the reference kernels adamw_seg is checked against
+  await rn.compile({ ...unetKernels(), ...kit });
   const res = [];
   for (const [i, c] of sel.entries()) {
     const r = rng(seed + 31337 + i * 104729);
