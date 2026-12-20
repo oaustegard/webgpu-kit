@@ -238,6 +238,13 @@ export function unetKernels() {
   }
   let tot = wsum(a, lid.x);
   if (lid.x == 0u) { PART[gi] = tot; }` };
+  // rectified-flow batch: XT = (1 - t[n]) X0 + t[n] EPS, TGT = EPS - X0, for N images of CHW values
+  K.flow_mix = { u: ["N", "CHW"], b: [["X0", "r", "f32"], ["EPS", "r", "f32"], ["TT", "r", "f32"], ["XT", "rw", "f32"], ["TGT", "rw", "f32"]], wg: 256, body: `
+  let e = gi * 256u + lid.x;
+  if (e >= p.N * p.CHW) { return; }
+  let t = TT[e / p.CHW];
+  XT[e] = (1.0 - t) * X0[e] + t * EPS[e];
+  TGT[e] = EPS[e] - X0[e];` };
   return K;
 }
 

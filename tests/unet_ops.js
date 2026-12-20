@@ -190,6 +190,13 @@ const smallCases = [
     for (let i = 0; i < n; i++) part[i >> 8] += (Y[i] - T[i]) ** 2;
     return [["DY", await rn.read(bD), Y.map((v, i) => 2 * inv * (v - T[i]))], ["PART", await rn.read(bP), part]];
   } },
+  { name: "flow_mix n3 chw250", op: "flow_mix", async run(rn, r) {
+    const N = 3, CHW = 250, n = N * CHW, X0 = f64(randn(r, n)), E = f64(randn(r, n)), TT = f64(randn(r, N).map((v) => 1 / (1 + Math.exp(-v))));
+    const bX = rn.buf("X0", n, f32(X0)), bE = rn.buf("EPS", n, f32(E)), bT = rn.buf("TT", N, f32(TT)), bY = rn.buf("XT", n), bG = rn.buf("TGT", n);
+    rn.op("flow_mix", [bX, bE, bT, bY, bG], { N, CHW }, g256(n));
+    const tt = f32(TT);
+    return [["XT", await rn.read(bY), X0.map((v, i) => (1 - tt[(i / CHW) | 0]) * v + tt[(i / CHW) | 0] * E[i])], ["TGT", await rn.read(bG), E.map((v, i) => v - X0[i])]];
+  } },
 ];
 
 export const unetCases = [
