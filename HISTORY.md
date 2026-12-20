@@ -4,6 +4,11 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.6.0 (2026-12-20)
+
+Minor release. Adds `flow_mix` to `train/unet.js`: a rectified-flow training step's noised input and target in
+one pass, for wgsl-image-diffusion's browser tag-model trainer. One parity case. No existing output changes.
+
 ### v0.5.0 (2026-12-20)
 
 Minor release. Adds `train/unet.js`, the kernels a diffusion U-Net's training needs beyond the attention and

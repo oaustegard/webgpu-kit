@@ -26,7 +26,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `train/convnorm.js` | GroupNorm `gn_stats`, `gn_bwd_red`, `gn_bwd_dx` and `gn_pgrad` (with the SiLU fused in), `up2` and `up2_bwd` (nearest 2x and its backward), `l1_loss`, `psum`, `ema`, `sqdiff_img` (holdout error), `img_load`, the PCG noise kernel with its JS mirror `pcg` / `noiseG`, and `blur3`; `convNormKernels()` returns their specs |
 | `train/lpips.js` | LPIPS (AlexNet, lpips v0.1) as a training loss for a frozen network: `lconv` and `lconv_dx` (general kernel size, stride and padding, ReLU fused), `mpool` / `mpool_dx` (3×3 stride-2 max pool, argmax saved), `lp_scale` (the scaling layer, optional clamp to [-1, 1]), `lp_norm` / `lp_norm_dx` (per-pixel unit norm over channels), `lp_lin` / `lp_lin_dx` (the 1×1 non-negative layers and spatial mean), `clamp_dx`; input gradients only, no weight gradients |
 | `train/mpgan.js` | a magnitude-preserving discriminator's layers (EDM2 style), to run with `train/conv.js` convs: MP weight normalisation of kit-layout conv weights (`mpw_fwd`, `mpw_bwd`, and `mpw_renorm` for the forced post-update normalisation), `mp_lrelu`, `mp_sum`, `mp_pool2` (2×2 average times 2), a dense layer `mpd_fwd` / `mpd_dx` / `mpd_dw`, `mp_scale`, `mp_softplus` (non-saturating GAN losses), `mp_r1` (finite-difference R1 penalty) and the logit gain `mp_gain` / `mp_gain_bwd` |
-| `train/unet.js` | what training a diffusion U-Net needs beyond `train/kernels.js` (attention, matmul) and the conv kernels: stride-2 conv forward, input and weight gradients (`conv3s2*`), FiLM folded into the GroupNorm (a, b) pairs and its backward (`film`, `film_bwd`), the token layout for attention (`to_tok`, `from_tok`), upsample-and-concat and its backward (`cat_up`, `cat_bwd_a`, `cat_bwd_b`), `bias_add`, `colsum_g`, `silu_f`, `silu_bwd`, `mse_loss` |
+| `train/unet.js` | what training a diffusion U-Net needs beyond `train/kernels.js` (attention, matmul) and the conv kernels: stride-2 conv forward, input and weight gradients (`conv3s2*`), FiLM folded into the GroupNorm (a, b) pairs and its backward (`film`, `film_bwd`), the token layout for attention (`to_tok`, `from_tok`), upsample-and-concat and its backward (`cat_up`, `cat_bwd_a`, `cat_bwd_b`), `bias_add`, `colsum_g`, `silu_f`, `silu_bwd`, `mse_loss`, and `flow_mix` (a rectified-flow step's x_t and target in one pass) |
 | `onnx/onnx.js` | `parseModel`: reads a `.onnx` file (protobuf) into nodes, attributes, initializers, inputs, outputs, opset and metadata; float32, float16, int64, int32, int8, uint8, int4, uint4 and bool tensors; tensors stored as external data are refused |
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 59 ops |
 | `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers kept in a pool for reuse across runs, up to `POOL_LIMIT` (32 MB). `new GpuGraph(device, graph)` takes a `GPUDevice` or a `Gpu`, the wrapper that owns the pipelines and the pool; `new Gpu(device, { poolLimit })` sets another limit |
@@ -164,7 +164,7 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js` and
-`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 306 cases, about 30 s on a
+`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 307 cases, about 30 s on a
 4-core Linux container. The conv-net training, LPIPS and discriminator cases (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`) are in the same run. `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
 
@@ -189,8 +189,8 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   per-kernel timings at a 64-to-256 upsampler's shapes project to 215 ms per training step at batch 16 for
   a ~1M-parameter network (forward, backward and loss; Adam and EMA not counted). This is a projection from
   kernel timings, not a measured training run. The LPIPS (19 of 19, worst 4.2e-6) and discriminator (57 of 57, worst 2.0e-6)
-  cases pass on the same Mac too (gpu-bridge job `kit-ops-lpips-mpgan`). The 27 U-Net cases (`tests/unet_ops.js`, worst 3.2e-7) pass
-  there too (`kit-ops-unet`); with them, wgsl-image-diffusion's 23.2M-parameter U-Net gets every parameter
+  cases pass on the same Mac too (gpu-bridge job `kit-ops-lpips-mpgan`). The 28 U-Net cases (`tests/unet_ops.js`, worst 3.2e-7) pass
+  there too (`kit-ops-unet2`); with them, wgsl-image-diffusion's 23.2M-parameter U-Net gets every parameter
   gradient within 3.1e-6 of float64 PyTorch.
 - **ONNX** (102 cases): every op in `onnx/graph.js`'s `OPS`, each in a one-node graph that
   `tests/onnx_build.js` encodes in memory, or in a short chain: weights folded at load (DequantizeLinear
