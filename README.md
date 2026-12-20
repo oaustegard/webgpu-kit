@@ -165,7 +165,8 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js` and
 `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 307 cases, about 30 s on a
-4-core Linux container. The conv-net training, LPIPS and discriminator cases (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`) are in the same run. `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
+4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
+(`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
 
 - **Ops** (44 cases): each matmul format with bias, GELU, accumulate and alpha; RMS and LayerNorm in all
@@ -185,13 +186,14 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   2.8e-7 for GroupNorm and 1.2e-7 for the data kernels.
 - **LPIPS kernels** (19 cases, `tests/lpips_ops.js`): the AlexNet convs and their input gradients at kernel sizes 11, 5 and 3 with strides 4, 2 and 1, max pool and its gather backward, the scaling layer with and without the clamp, unit-norm, the linear layers, the clamp backward, and a composite LPIPS value and input gradient on a 64×64 pair, against float64 references; the worst is 4.2e-6 (the composite).
 - **MP discriminator kernels** (57 cases, `tests/mpgan_ops.js`): weight normalisation and its backward (checked against finite differences), renormalisation, mp_lrelu, mp_sum, the pool, the dense layer at 4096×256, the losses, R1, the gain, and two small end-to-end discriminators built with `train/conv.js`, comparing logits, the input gradient and every weight gradient; the worst is 1.9e-6.
-- **Mac result:** 36 of 36 conv-net parity cases pass on an Apple M-series Mac (Chrome 159), and the
-  per-kernel timings at a 64-to-256 upsampler's shapes project to 215 ms per training step at batch 16 for
-  a ~1M-parameter network (forward, backward and loss; Adam and EMA not counted). This is a projection from
-  kernel timings, not a measured training run. The LPIPS (19 of 19, worst 4.2e-6) and discriminator (57 of 57, worst 2.0e-6)
-  cases pass on the same Mac too (gpu-bridge job `kit-ops-lpips-mpgan`). The 28 U-Net cases (`tests/unet_ops.js`, worst 3.2e-7) pass
-  there too (`kit-ops-unet2`); with them, wgsl-image-diffusion's 23.2M-parameter U-Net gets every parameter
-  gradient within 3.1e-6 of float64 PyTorch.
+- **U-Net training kernels** (28 cases, `tests/unet_ops.js`): stride-2 conv and both its gradients (checked
+  against finite differences), FiLM and its backward, the attention token layout, upsample-and-concat and its
+  backward, the elementwise and loss kernels, against float64 references; the worst is 3.2e-7.
+- **Mac result:** every case in the four conv-net, LPIPS, discriminator and U-Net sets also passes on an Apple
+  M-series Mac (Chrome 159), run through the gpu-bridge described below: worst 4.2e-6 (LPIPS), 2.0e-6
+  (discriminator), 3.2e-7 (U-Net). Per-kernel timings at a 64-to-256 image upsampler's shapes project to 215 ms
+  per training step at batch 16 for a ~1M-parameter network (forward, backward and loss); a projection, not a
+  measured run.
 - **ONNX** (102 cases): every op in `onnx/graph.js`'s `OPS`, each in a one-node graph that
   `tests/onnx_build.js` encodes in memory, or in a short chain: weights folded at load (DequantizeLinear
   per tensor, per axis and int4 blocked; float16 through Cast), integer shape arithmetic around a GPU
