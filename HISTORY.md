@@ -4,6 +4,14 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.5.0 (2026-12-20)
+
+Minor release. Adds `train/unet.js`, the kernels a diffusion U-Net's training needs beyond the attention and
+matmul of `train/kernels.js` and the conv kernels: stride-2 conv with both gradients, FiLM and its backward,
+the token layout for attention, upsample-and-concat with its backward, and small elementwise and loss
+kernels. 27 parity cases in `tests/unet_ops.js`, passing on SwiftShader and an Apple M-series Mac. No
+existing output changes.
+
 ### v0.4.0 (2026-12-19)
 
 Minor release. Adds `train/lpips.js`, LPIPS (AlexNet, lpips v0.1) as a loss with input gradients for a frozen
