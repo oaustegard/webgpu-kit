@@ -1,6 +1,6 @@
 {
   "name": "webgpu-kit",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Shape-specialized WGSL kernels, a small WebGPU runtime for hand-written model engines, and an ONNX graph executor on WebGPU, for the browser",
   "type": "module",
   "private": true,

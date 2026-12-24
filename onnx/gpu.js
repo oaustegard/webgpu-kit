@@ -15,7 +15,7 @@
 // Each kernel is specialized only by its op (the WGSL source); shapes, strides and offsets go in a
 // small storage buffer of u32 words, so an input of any size compiles nothing new after the first one.
 
-import { OPS, bstrides, broadcastDims, convUnsupported, size, sliceParams, softmaxAxis, stridesOf } from "./graph.js";
+import { OPS, bstrides, broadcastDims, convUnsupported, resizePlan, size, sliceParams, softmaxAxis, stridesOf } from "./graph.js";
 
 const WG = 64;
 const MAXR = 6; // tensor rank the index kernels handle
@@ -338,6 +338,22 @@ const POOL = HEAD(1) + `${MAIN}
   Y[e] = s;
 }`;
 
+// bilinear resize with half_pixel coordinates of [n / (OH OW), H, W]: P = [n, H, W, OH, OW, f sy, f sx]
+const RESIZE_LINEAR = HEAD(1) + `${MAIN}
+  if (e >= P[0]) { return; }
+  let H = P[1]; let W = P[2]; let OH = P[3]; let OW = P[4];
+  let q = e / (OH * OW); let oy = (e / OW) % OH; let ox = e % OW;
+  let py = clamp((f32(oy) + 0.5) / bitcast<f32>(P[5]) - 0.5, 0.0, f32(H - 1u));
+  let px = clamp((f32(ox) + 0.5) / bitcast<f32>(P[6]) - 0.5, 0.0, f32(W - 1u));
+  let y0 = u32(py); let x0 = u32(px);
+  let y1 = min(y0 + 1u, H - 1u); let x1 = min(x0 + 1u, W - 1u);
+  let v = py - f32(y0); let u = px - f32(x0);
+  let b = q * H * W;
+  let top = X0[b + y0 * W + x0] * (1.0 - u) + X0[b + y0 * W + x1] * u;
+  let bot = X0[b + y1 * W + x0] * (1.0 - u) + X0[b + y1 * W + x1] * u;
+  Y[e] = top * (1.0 - v) + bot * v;
+}`;
+
 const UNARY = {
   Sigmoid: "1.0 / (1.0 + exp(-a))",
   HardSwish: "a * clamp(a * (1.0 / 6.0) + 0.5, 0.0, 1.0)",
@@ -346,6 +362,7 @@ const UNARY = {
   Sqrt: "sqrt(a)",
   Abs: "abs(a)",
   Neg: "-a",
+  Ceil: "ceil(a)",
   Exp: "exp(a)",
   Sin: "sc_(a, false)",
   Cos: "sc_(a, true)",
@@ -657,10 +674,12 @@ export class GpuGraph {
       return [out];
     }
     if (op === "Resize" && isG(f)) {
-      const meta = OPS.Resize(n, [{ dtype: "f32", dims: f.dims, data: new Float32Array(size(f.dims)) }, ...ins.slice(1)])[0];
-      const od = meta.dims, sc = od.map((v, i) => v / f.dims[i]);
-      // as the CPU op: out/in when sizes are given, else the scales input
-      const scales = ins[3] && size(ins[3].dims) ? sc : Array.from(ins[2].data);
+      const { mode, od, sc: scales } = resizePlan(n, f.dims, ins[2], ins[3]);
+      if (mode === "linear") {
+        const out = this.mk("f32", od), tot = size(od);
+        this.gpu.dispatch(RESIZE_LINEAR, [tot, f.dims[2], f.dims[3], od[2], od[3], { f: scales[2] }, { f: scales[3] }], out.buf, [f.buf], this.gpu.grid(tot));
+        return [out];
+      }
       const out = this.mk(f.dtype, od);
       this.gpu.dispatch(RESIZE, [size(od), od.length, ...pad6(od, 1), ...pad6(stridesOf(f.dims)), ...pad6(f.dims, 1), 0, 0, 0, 0, 0, 0, ...pad6(scales.map((v) => ({ f: v })), { f: 1 })],
         out.buf, [f.buf], this.gpu.grid(size(od)));
@@ -726,6 +745,10 @@ export class GpuGraph {
       const keep = A.keepdims ?? 1;
       const od = keep ? f.dims.map((d, i) => (axes.includes(i) ? 1 : d)) : f.dims.filter((_, i) => !axes.includes(i));
       return [this.rowOp(f, D, inner, op === "ReduceMean" ? 1 : op === "ReduceSum" ? 0 : 5, this.mk("f32", od))];
+    }
+    if (op === "GlobalAveragePool" && isG(f)) {
+      const od = f.dims.map((d, i) => (i < 2 ? d : 1));
+      return [this.rowOp(f, size(f.dims.slice(2)), 1, 1, this.mk("f32", od))];
     }
     if (op === "ArgMax" && isG(f) && !A.select_last_index) {
       const r = f.dims.length, a = axisOf(A.axis ?? 0, r);

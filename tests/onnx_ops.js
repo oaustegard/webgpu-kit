@@ -51,7 +51,7 @@ function makeCases(seed = 1) {
   // ---- elementwise, one input
   for (const [op, x] of [
     ["Sigmoid", N(X, 4)], ["HardSwish", N(X, 4)], ["Relu", N(X)], ["Erf", N(X, 2.5)], ["Sqrt", U(X, 0.01, 9)],
-    ["Abs", N(X)], ["Neg", N(X)], ["Exp", N(X, 3)], ["Sin", N(X, 60)], ["Cos", N(X, 60)], ["Softplus", N(X, 15)],
+    ["Abs", N(X)], ["Neg", N(X)], ["Ceil", N(X, 3)], ["Exp", N(X, 3)], ["Sin", N(X, 60)], ["Cos", N(X, 60)], ["Softplus", N(X, 15)],
   ]) one(`${op}`, op, { x });
   one("Not", "Not", { x: B(X) }, { out: "bool" });
   one("Clip min max inputs", "Clip", { x: N(X, 2) }, { inits: { lo: S(-0.5), hi: S(0.7) }, opset: 13 });
@@ -94,7 +94,12 @@ function makeCases(seed = 1) {
   const nearest = { mode: "nearest", coordinate_transformation_mode: "asymmetric", nearest_mode: "floor" };
   one("Resize nearest by scales", "Resize", { x: N([1, 2, 3, 4]) }, { inits: { sc: { dtype: "f32", dims: [4], data: Float32Array.of(1, 1, 2, 3) } }, ins: ["x", "", "sc"], attrs: nearest, opset: 13 });
   one("Resize nearest by sizes", "Resize", { x: N([1, 2, 5, 4]) }, { inits: { sz: I([4], [1, 2, 7, 9]) }, ins: ["x", "", "", "sz"], attrs: nearest, opset: 13 });
-  one("Resize linear raises", "Resize", { x: N([1, 2, 3, 4]) }, { inits: { sc: { dtype: "f32", dims: [4], data: Float32Array.of(1, 1, 2, 2) } }, ins: ["x", "", "sc"], attrs: { mode: "linear" }, opset: 13, throws: /Resize linear/ });
+  const linear = { mode: "linear", coordinate_transformation_mode: "half_pixel" };
+  one("Resize linear up 2x by scales", "Resize", { x: N([2, 3, 5, 7]) }, { inits: { sc: { dtype: "f32", dims: [4], data: Float32Array.of(1, 1, 2, 2) } }, ins: ["x", "", "sc"], attrs: linear, opset: 13 });
+  one("Resize linear by sizes", "Resize", { x: N([1, 2, 6, 9]) }, { inits: { sz: I([4], [1, 2, 13, 20]) }, ins: ["x", "", "", "sz"], attrs: linear, opset: 17 });
+  one("Resize linear down by sizes", "Resize", { x: N([1, 2, 16, 12]) }, { inits: { sz: I([4], [1, 2, 7, 5]) }, ins: ["x", "", "", "sz"], attrs: linear, opset: 17 });
+  one("Resize cubic raises", "Resize", { x: N([1, 2, 3, 4]) }, { inits: { sc: { dtype: "f32", dims: [4], data: Float32Array.of(1, 1, 2, 2) } }, ins: ["x", "", "sc"], attrs: { mode: "cubic" }, opset: 13, throws: /Resize cubic/ });
+  one("Resize linear over channels raises", "Resize", { x: N([1, 2, 3, 4]) }, { inits: { sc: { dtype: "f32", dims: [4], data: Float32Array.of(1, 2, 2, 2) } }, ins: ["x", "", "sc"], attrs: linear, opset: 13, throws: /last two axes/ });
 
   // ---- convolution and pooling
   one("Conv pointwise with bias", "Conv", { x: N([2, 8, 5, 7]) }, { inits: { w: N([16, 8, 1, 1], 0.3), b: N([16]) } });
@@ -110,6 +115,8 @@ function makeCases(seed = 1) {
   one("MaxPool ceil_mode", "MaxPool", { x: N([1, 2, 8, 8]) }, { attrs: { kernel_shape: [3, 3], strides: [2, 2], ceil_mode: 1 } });
   one("AveragePool pads excluded", "AveragePool", { x: N([2, 2, 7, 7]) }, { attrs: { kernel_shape: [2, 2], strides: [2, 2], pads: [0, 0, 1, 1] } });
   one("AveragePool pads included", "AveragePool", { x: N([1, 3, 6, 5]) }, { attrs: { kernel_shape: [3, 3], pads: [1, 1, 1, 1], count_include_pad: 1 } });
+  one("GlobalAveragePool short", "GlobalAveragePool", { x: N([2, 3, 5, 7]) });
+  one("GlobalAveragePool long", "GlobalAveragePool", { x: N([1, 4, 32, 32]) });
   one("MaxPool dilations raise", "MaxPool", { x: N([1, 2, 8, 8]) }, { attrs: { kernel_shape: [2, 2], dilations: [2, 2] }, throws: /dilations/ });
 
   // ---- matrix products
