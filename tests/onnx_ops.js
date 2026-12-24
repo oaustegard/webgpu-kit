@@ -9,6 +9,8 @@
 // the CPU executor. Each case names the op and the kernel path it reaches (short or long rows, the
 // pointwise or the direct conv, broadcast strides). `cpuOps` is how many nodes the GPU executor is
 // expected to run on the CPU: 0 for an op with a kernel, so a case cannot pass by falling back.
+// `inPlace`, where given, is how many must overwrite their input's buffer. runHoldOps adds the checks that
+// take more than one run: tensors held on the GPU between runs, and the bytes they leave behind.
 // `throws` marks a case whose attributes the executors do not implement: both must raise, and the
 // onnxruntime check skips it.
 
@@ -45,7 +47,7 @@ function makeCases(seed = 1) {
     const outputs = outs ?? { y: out };
     cases.push({ name, opset, feeds, inits, nodes: [node(op, inputs, Object.keys(outputs), attrs)], outputs, cpuOps, throws });
   };
-  const graph = (name, { feeds, inits = {}, nodes, outputs, opset = 17, cpuOps = 0, uploadFeeds = true }) => cases.push({ name, opset, feeds, inits, nodes, outputs, cpuOps, uploadFeeds, throws: null });
+  const graph = (name, { feeds, inits = {}, nodes, outputs, opset = 17, cpuOps = 0, uploadFeeds = true, inPlace = null }) => cases.push({ name, opset, feeds, inits, nodes, outputs, cpuOps, uploadFeeds, inPlace, throws: null });
 
   const X = [2, 3, 17, 5];
   // ---- elementwise, one input
@@ -190,6 +192,57 @@ function makeCases(seed = 1) {
       node("Add", ["h7", "b2"], ["h8"]), node("Add", ["h8", "x"], ["h9"]), node("LayerNormalization", ["h9", "g", "bb"], ["y"], { axis: -1 })],
     outputs: { y: "f32" },
   });
+
+  // ---- elementwise ops written over their input: h, from the Add, is an intermediate with one reader
+  const V = [2, 3, 17, 5], zero = S(0), add = node("Add", ["x", "z"], ["h"]);
+  for (const [op, x] of [
+    ["Sigmoid", N(V, 4)], ["HardSwish", N(V, 4)], ["Relu", N(V)], ["Erf", N(V, 2.5)], ["Sqrt", U(V, 0.01, 9)], ["Abs", N(V)],
+    ["Neg", N(V)], ["Ceil", N(V, 3)], ["Exp", N(V, 3)], ["Sin", N(V, 60)], ["Cos", N(V, 60)], ["Softplus", N(V, 15)],
+  ]) graph(`in place ${op}`, { feeds: { x }, inits: { z: zero }, nodes: [add, node(op, ["h"], ["y"])], outputs: { y: "f32" }, inPlace: 1 });
+  graph("in place Clip", { feeds: { x: N(V, 2) }, inits: { z: zero, lo: S(-0.5), hi: S(0.7) }, nodes: [add, node("Clip", ["h", "lo", "hi"], ["y"])], outputs: { y: "f32" }, inPlace: 1 });
+  graph("in place Cast to bool, then Not", { feeds: { x: halves(V) }, inits: { z: zero }, nodes: [add, node("Cast", ["h"], ["c"], { to: 9 }), node("Not", ["c"], ["y"])], outputs: { y: "bool" }, inPlace: 2 });
+  graph("in place through a Reshape", { feeds: { x: N(V) }, inits: { z: zero, s: I([2], [6, -1]) }, nodes: [add, node("Reshape", ["h", "s"], ["r"]), node("Neg", ["r"], ["y"])], outputs: { y: "f32" }, inPlace: 1 });
+  // and the inputs an op must leave alone
+  graph("not in place: a later node reads the input", { feeds: { x: N(V) }, inits: { z: zero }, inPlace: 0,
+    nodes: [add, node("Exp", ["h"], ["e"]), node("Mul", ["h", "e"], ["y"])], outputs: { y: "f32" } });
+  graph("not in place: a Reshape of the input is read later", { feeds: { x: N(V) }, inits: { z: zero, s: I([2], [6, -1]), s2: I([4], V) }, inPlace: 0,
+    nodes: [add, node("Reshape", ["h", "s"], ["r"]), node("Exp", ["h"], ["e"]), node("Reshape", ["r", "s2"], ["r2"]), node("Mul", ["r2", "e"], ["y"])], outputs: { y: "f32" } });
+  graph("not in place: the input is a wanted output", { feeds: { x: N(V) }, inits: { z: zero }, inPlace: 0,
+    nodes: [add, node("Exp", ["h"], ["y"])], outputs: { h: "f32", y: "f32" } });
+  graph("not in place: a Reshape of the input is a wanted output", { feeds: { x: N(V) }, inits: { z: zero, s: I([2], [6, -1]) }, inPlace: 0,
+    nodes: [add, node("Reshape", ["h", "s"], ["r"]), node("Exp", ["h"], ["y"])], outputs: { r: "f32", y: "f32" } });
+  graph("not in place: the input is a feed", { feeds: { x: N(V) }, inPlace: 0,
+    nodes: [node("Exp", ["x"], ["y"])], outputs: { y: "f32" } });
+
+  // ---- a side of the matmul grid over 65,535 workgroups of 16
+  one("Conv pointwise over 1,048,560 positions", "Conv", { x: N([1, 2, 960, 1280]) }, { inits: { w: N([3, 2, 1, 1], 0.5), b: N([3]) } });
+  one("MatMul over 1,048,560 rows", "MatMul", { a: N([1048600, 2]) }, { inits: { w: N([2, 3], 0.5) } });
+  one("MatMul over 65,535 batches", "MatMul", { a: N([65600, 1, 2]) }, { inits: { w: N([2, 3], 0.5) } });
+
+  // ---- a bias added in the product's own buffer. The biases are as large as the products, so one dropped or
+  // added twice is far outside the tolerance
+  one("Conv pointwise bias, batch of 3", "Conv", { x: N([3, 5, 6, 7]) }, { inits: { w: N([20, 5, 1, 1], 0.3), b: U([20], 2, 5) } });
+  one("Conv pointwise bias, 1-D", "Conv", { x: N([2, 5, 40]) }, { inits: { w: N([9, 5, 1], 0.3), b: U([9], 2, 5) } });
+  one("Conv pointwise bias, group 2", "Conv", { x: N([2, 6, 5, 7]) }, { inits: { w: N([8, 3, 1, 1], 0.3), b: U([8], 2, 5) }, attrs: { group: 2 } });
+  one("Conv pointwise bias over 1,048,560 positions", "Conv", { x: N([1, 1, 1024, 1032]) }, { inits: { w: N([2, 1, 1, 1], 0.3), b: U([2], 2, 5) } });
+  one("Gemm bias per row", "Gemm", { a: N([6, 10]) }, { inits: { w: N([10, 8], 0.3), c: U([6, 1], 2, 5) } });
+  one("Gemm bias scalar", "Gemm", { a: N([6, 10]) }, { inits: { w: N([10, 8], 0.3), c: S(3) } });
+  one("Gemm bias a feed", "Gemm", { a: N([6, 10]), c: U([6, 8], 2, 5) }, { inits: { w: N([10, 8], 0.3) }, ins: ["a", "w", "c"] });
+  one("Gemm bias over 1,048,560 rows", "Gemm", { a: N([1048600, 2]) }, { inits: { w: N([2, 2], 0.3), c: U([2], 2, 5) } });
+
+  // ---- zero-length feeds
+  graph("zero-length feed: an empty cache", {
+    feeds: { x: N([2, 3, 5, 4]), past: N([2, 3, 0, 4]) },
+    nodes: [node("Concat", ["past", "x"], ["now"], { axis: 2 }), node("Transpose", ["now"], ["t"], { perm: [0, 1, 3, 2] }), node("MatMul", ["x", "t"], ["y"])],
+    outputs: { now: "f32", y: "f32" },
+  });
+  graph("zero-length feed through every kind of kernel", {
+    feeds: { x: N([2, 0, 4]) }, inits: { w: N([4, 3]), k: S(2), g: N([4]), ix: I([2], [1, 0]) },
+    nodes: [node("Mul", ["x", "k"], ["m"]), node("Relu", ["m"], ["r"]), node("Transpose", ["r"], ["t"], { perm: [1, 0, 2] }), node("Gather", ["t", "ix"], ["ga"], { axis: 1 }),
+      node("Softmax", ["ga"], ["sm"]), node("LayerNormalization", ["sm", "g"], ["ln"]), node("MatMul", ["ln", "w"], ["mm"]),
+      node("Concat", ["mm", "mm"], ["y"], { axis: 1 }), node("ReduceSum", ["x"], ["s"])],
+    outputs: { y: "f32", s: "f32" }, cpuOps: 1,
+  });
   return cases;
 }
 
@@ -254,11 +307,194 @@ export async function runOnnxOps(device, { only = "", tol = 1e-4, log = () => {}
         const v = verdict(Object.keys(c.outputs).map((k) => compare(got[k], ref[k])), tol);
         row = { ...row, ...v, cpuOps: r.stats.cpuOps, reads: r.stats.reads };
         if (r.stats.cpuOps !== c.cpuOps) row = { ...row, pass: false, error: `${r.stats.cpuOps} ops on the CPU, expected ${c.cpuOps}` };
+        if (c.inPlace != null && r.stats.inPlace !== c.inPlace) row = { ...row, pass: false, error: `${r.stats.inPlace} ops in place, expected ${c.inPlace}` };
       }
     } catch (err) {
       row = { ...row, pass: false, error: String(err.message || err) };
     }
     log(`${row.pass ? "ok  " : "FAIL"} ${row.name}${row.rel != null ? ` rel ${row.rel.toExponential(2)}` : ""}${row.cpuOps ? ` cpu ${row.cpuOps}` : ""}${row.raised && !row.pass ? ` raised: ${row.raised}` : ""}${row.error ? " " + row.error : ""}`);
+    res.push(row);
+  }
+  return [...res, ...await runHoldOps(device, { only, tol, log })];
+}
+
+// a device that counts the bytes of its live buffers and of its largest moment
+export function meter(device) {
+  const m = {
+    live: 0, peak: 0, queue: device.queue,
+    createBuffer(d) {
+      const b = device.createBuffer(d), destroy = b.destroy.bind(b);
+      let there = true;
+      m.live += d.size; m.peak = Math.max(m.peak, m.live);
+      b.destroy = () => { if (there) { there = false; m.live -= d.size; } destroy(); };
+      return b;
+    },
+  };
+  for (const k of ["createShaderModule", "createComputePipeline", "createBindGroup", "createCommandEncoder"]) m[k] = (d) => device[k](d);
+  return m;
+}
+
+// Tensors held across runs. Each check gets a fresh Gpu on a metered device, and a builder of executors on it.
+const holdChecks = {
+  "a held cache, grown from empty over four runs": async ({ make, gpu, near, eq, T }) => {
+    const { g, r } = make({ x: T([2, 1, 4], 1), past: T([2, 0, 4], 1) }, { w: T([4, 4], 2) }, [
+      node("MatMul", ["x", "w"], ["k"]), node("Concat", ["past", "k"], ["now"], { axis: 1 }),
+      node("Transpose", ["now"], ["t"], { perm: [0, 2, 1] }), node("MatMul", ["x", "t"], ["y"])], ["y", "now"]);
+    let reads = 0;
+    const read = gpu.read.bind(gpu);
+    gpu.read = (...a) => { reads++; return read(...a); };
+    let past = T([2, 0, 4], 1), ref = past;
+    for (let k = 0; k < 4; k++) {
+      const x = T([2, 1, 4], 10 + k);
+      const a = await r.run({ x, past }, ["y"], { hold: ["now"] }), b = g.run({ x, past: ref });
+      eq(a.now.gpu, true, "now is a GPU tensor");
+      eq(a.now.dims.join(), `2,${k + 1},4`, "its dims");
+      near(a.y, b.y, `y of run ${k}`);
+      r.free(past);
+      past = a.now; ref = b.now;
+    }
+    eq(reads, 4, "readbacks: y once a run, the cache never");
+    near(await r.down(past), ref, "the cache");
+  },
+  "a held tensor fed to several runs and to another executor keeps its value": async ({ make, gpu, near, eq, T }) => {
+    const { g, r } = make({ x: T([3, 5], 1) }, { z: T([5], 2) }, [node("Add", ["x", "z"], ["h"]), node("Exp", ["h"], ["y"])], ["y"]);
+    const x = T([3, 5], 3), want = g.run({ x }, ["h", "y"]);
+    const { h, y } = await r.run({ x }, ["y"], { hold: ["h"] });
+    eq(r.stats.inPlace, 0, "Exp over a held tensor in place");
+    near(y, want.y, "y");
+    const next = make({ h: T([3, 5], 1) }, {}, [node("Neg", ["h"], ["y"])], ["y"]);
+    for (let k = 0; k < 3; k++) {
+      near((await next.r.run({ h })).y, next.g.run({ h: want.h }).y, `Neg of the held tensor, run ${k}`);
+      eq(next.r.stats.inPlace, 0, "Neg over a held feed in place");
+    }
+    // Neg is the last reader of i, a view of the feed, while h itself is read again after it
+    const viaView = make({ h: T([3, 5], 1) }, {}, [node("Identity", ["h"], ["i"]), node("Neg", ["i"], ["n"]), node("Mul", ["n", "h"], ["y"])], ["y"]);
+    near((await viaView.r.run({ h })).y, viaView.g.run({ h: want.h }).y, "Neg of an Identity of the held feed");
+    eq(viaView.r.stats.inPlace, 0, "Neg over an Identity of a held feed in place");
+    near(await r.down(h), want.h, "h after the runs");
+    r.free(h);
+    r.free(h);
+    eq([...gpu.pool.values()].flat().filter((b) => b === h.buf).length, 1, "times a tensor freed twice is in the pool");
+    let err = null;
+    await next.r.run({ h }).catch((e) => { err = e; });
+    eq(/freed/.test(err?.message), true, "feeding a freed tensor raises");
+  },
+  "a held Reshape of an op's input keeps its value": async ({ make, near, eq, T }) => {
+    const { g, r } = make({ x: T([3, 4], 1) }, { z: T([4], 2), s: { dtype: "i64", dims: [1], data: Float64Array.of(12) } },
+      [node("Add", ["x", "z"], ["h"]), node("Reshape", ["h", "s"], ["v"]), node("Exp", ["h"], ["y"])], ["y"]);
+    const x = T([3, 4], 3), want = g.run({ x }, ["v", "y"]);
+    const { v, y } = await r.run({ x }, ["y"], { hold: ["v"] });
+    eq(r.stats.inPlace, 0, "ops in place");
+    near(y, want.y, "y"); near(await r.down(v), want.v, "v");
+  },
+  "a caller's feed and a weight keep their values": async ({ make, near, eq, T }) => {
+    const w = T([4, 4], 2), { g, r } = make({ x: T([3, 4], 1) }, { w }, [node("MatMul", ["x", "w"], ["m"])], ["m"]);
+    g.append([node("Neg", ["w"], ["nw"]), node("Exp", ["x"], ["ex"]), node("MatMul", ["ex", "nw"], ["y"])]);
+    const x = T([3, 4], 3), x0 = x.data.slice();
+    for (let k = 0; k < 2; k++) {
+      const a = await r.run({ x }, ["m", "y"]), b = g.run({ x }, ["m", "y"]);
+      near(a.m, b.m, `m, run ${k}`); near(a.y, b.y, `y, run ${k}`);
+      eq(r.stats.inPlace, 0, "ops in place");
+    }
+    eq(x.data.join(), x0.join(), "the feed's data");
+  },
+  "holding a feed, a weight, an Identity of a held feed and an integer": async ({ make, gpu, meter, near, eq, T }) => {
+    const w = T([4], 2), { g, r } = make({ x: T([3, 4], 1) }, { w }, [node("Identity", ["x"], ["i"]), node("Add", ["i", "w"], ["y"]), node("Shape", ["x"], ["s"])], ["y", "s", "w"]);
+    const x = T([3, 4], 3), names = ["x", "i", "w", "s"];
+    const a = await r.run({ x }, ["y"], { hold: names });
+    near(await r.down(a.x), x, "x"); near(await r.down(a.i), x, "i"); near(await r.down(a.w), w, "w");
+    eq(Array.from(a.s.data).join(), "3,4", "an integer value stays on the CPU");
+    const b = await r.run({ x: a.x }, ["y"], { hold: ["i"] });
+    r.free(a.x); r.free(a.i);
+    near(await r.down(b.i), x, "an Identity of a feed, after the feed is freed");
+    near((await r.run({ x: b.i })).y, g.run({ x }).y, "and fed again");
+    r.free(b.i); r.free(a.w); r.free(a.s);
+    near((await r.run({ x })).y, g.run({ x }).y, "a run after everything is freed");
+    gpu.trim(0);
+    eq(meter.live, 16, "bytes left (the uploaded weight)");
+  },
+  "a tensor freed while a run is reading it": async ({ make, gpu, meter, near, eq, T }) => {
+    const { g, r } = make({ x: T([3, 4], 1) }, {}, [node("Exp", ["x"], ["e"]), node("Cast", ["e"], ["i"], { to: 7 }), node("Cast", ["i"], ["f"], { to: 1 }), node("Add", ["x", "f"], ["y"])], ["y"]);
+    const x = T([3, 4], 3), { x: h } = await r.run({ x }, [], { hold: ["x"] });
+    const p = r.run({ x: h });   // waits for the Cast's readback
+    r.free(h);
+    near((await p).y, g.run({ x }).y, "y");
+    gpu.trim(0);
+    eq(meter.live, 0, "bytes left");
+  },
+  "a failed run leaves held feeds usable": async ({ make, gpu, meter, near, eq, T }) => {
+    const { r } = make({ x: T([1, 1, 3, 4], 1) }, { z: T([4], 2) }, [node("Add", ["x", "z"], ["h"]), node("MaxPool", ["h"], ["y"], { kernel_shape: [2, 2], dilations: [2, 2] })], ["y"]);
+    const x = T([1, 1, 3, 4], 3), { h } = await r.run({ x }, [], { hold: ["h"] }).catch(() => ({}));
+    eq(h, undefined, "a failed run holds nothing");
+    const id = make({ x }, {}, [node("Identity", ["x"], ["y"])], ["y"]), { y } = await id.r.run({ x }, [], { hold: ["y"] });
+    let failed = 0;
+    for (let k = 0; k < 2; k++) await r.run({ x: y }).catch(() => { failed++; });
+    eq(failed, 2, "failed runs");
+    let err = null;
+    await id.r.run({ x: y }, [], { hold: ["nope"] }).catch((e) => { err = e; });
+    eq(/nope/.test(err?.message), true, "holding an unknown name raises");
+    near(await r.down(y), x, "the held feed");
+    id.r.free(y); gpu.trim(0);
+    eq(meter.live, 16, "bytes left (the uploaded weight)");
+  },
+  "a bias on a pointwise Conv or a Gemm takes no second buffer and leaves a held bias alone": async ({ make, gpu, near, eq, T }) => {
+    let made = 0;
+    const buffer = gpu.buffer.bind(gpu);
+    gpu.buffer = (n) => { made++; return buffer(n); };
+    const conv = make({ x: T([2, 4, 8, 8], 1) }, { w: T([6, 4, 1, 1], 2), b: T([6], 3) }, [node("Conv", ["x", "w", "b"], ["y"])], ["y"]);
+    const x = T([2, 4, 8, 8], 4);
+    near((await conv.r.run({ x })).y, conv.g.run({ x }).y, "Conv");
+    eq(made, 1, "buffers the Conv took");
+    const gemm = make({ a: T([5, 4], 1), c: T([5, 6], 1) }, { w: T([4, 6], 2) }, [node("Gemm", ["a", "w", "c"], ["y"])], ["y", "c"]);
+    const a = T([5, 4], 5), c = T([5, 6], 6), { c: held } = await gemm.r.run({ a, c }, [], { hold: ["c"] });
+    made = 0;
+    for (let k = 0; k < 2; k++) near((await gemm.r.run({ a, c: held }, ["y"])).y, gemm.g.run({ a, c }).y, `Gemm, run ${k}`);
+    eq(made, 2, "buffers two Gemm runs took");
+    near(await gemm.r.down(held), c, "the held bias");
+    gemm.r.free(held);
+  },
+  "no growth over 50 held steps": async ({ make, gpu, meter, near, eq, T }) => {
+    const w = T([32, 32], 2);
+    w.data.forEach((v, i) => { w.data[i] = v * 0.1; }); // a contracting step, so rounding does not build up over 50
+    const { g, r } = make({ x: T([64, 32], 1), s: T([64, 32], 1) }, { w }, [
+      node("MatMul", ["s", "w"], ["m"]), node("Add", ["m", "x"], ["a"]), node("Sin", ["a"], ["now"]), node("ReduceMean", ["now"], ["y"], { axes: [-1] })], ["y", "now"]);
+    let s = T([64, 32], 5), ref = s, at5 = 0;
+    for (let k = 1; k <= 50; k++) {
+      const x = T([64, 32], 100 + k), a = await r.run({ x, s }, ["y"], { hold: ["now"] }), b = g.run({ x, s: ref });
+      near(a.y, b.y, `y of step ${k}`);
+      r.free(s);
+      s = a.now; ref = b.now;
+      if (k === 5) at5 = meter.live;
+    }
+    eq(meter.live, at5, "live bytes after step 50 against step 5");
+    r.free(s); gpu.trim(0);
+    eq(meter.live, 32 * 32 * 4, "bytes left (the uploaded weight)");
+  },
+};
+
+async function runHoldOps(device, { only, tol, log }) {
+  const res = [];
+  for (const [title, check] of Object.entries(holdChecks)) {
+    const row = { name: `onnx hold: ${title}`, op: "hold", pass: true, rel: 0 };
+    if (only && !row.name.includes(only)) continue;
+    const m = meter(device), gpu = new Gpu(m);
+    const make = (feeds, inits, nodes, outs) => {
+      const g = Graph.fromBytes(caseModel({ opset: 17, feeds, inits, nodes, outputs: Object.fromEntries(outs.map((k) => [k, k === "s" ? "i64" : "f32"])) }));
+      return { g, r: new GpuGraph(gpu, g) };
+    };
+    const T = (dims, seed) => { const u = rng(seed); return { dtype: "f32", dims, data: Float32Array.from({ length: size(dims) }, () => u() * 2 - 1) }; };
+    const eq = (a, b, what) => { if (a !== b) throw new Error(`${what}: ${a}, expected ${b}`); };
+    const near = (a, b, what) => {
+      const v = verdict([compare(a, b)], tol);
+      if (!v.pass) throw new Error(`${what}: ${v.error ?? `rel ${v.rel}`}`);
+      row.rel = Math.max(row.rel, v.rel);
+    };
+    device.pushErrorScope("validation");
+    try { await check({ make, gpu, meter: m, near, eq, T }); }
+    catch (err) { row.pass = false; row.error = String(err.message || err); }
+    const bad = await device.popErrorScope();
+    if (bad) { row.pass = false; row.error = `${row.error ?? ""} GPU: ${bad.message}`; }
+    log(`${row.pass ? "ok  " : "FAIL"} ${row.name} rel ${row.rel.toExponential(2)}${row.error ? " " + row.error : ""}`);
     res.push(row);
   }
   return res;

@@ -70,20 +70,46 @@ Working engines to copy from are in [oaustegard/experiments](https://github.com/
 import { Graph } from "./webgpu-kit/onnx/graph.js";
 import { GpuGraph } from "./webgpu-kit/onnx/gpu.js";
 
-const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+const adapter = await navigator.gpu.requestAdapter();
+const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;           // the defaults stop at 128 MiB a tensor
+const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize, maxBufferSize } });
 const g = Graph.fromBytes(new Uint8Array(await (await fetch("model.onnx")).arrayBuffer()));
 const r = new GpuGraph(device, g);
 const data = new Float32Array(1 * 3 * 224 * 224);                               // the input, filled by you
 const out = await r.run({ x: { dtype: "f32", dims: [1, 3, 224, 224], data } });   // { [output name]: tensor }
 ```
 
-Feeds are keyed by the model's input names. `g.run(feeds)` returns the same outputs from the CPU
-executor, synchronously. A tensor is `{ dtype, dims, data }`:
+`Graph` parses the file and can run it on the CPU: `g.run(feeds)` returns the same outputs, synchronously and
+slowly, which is useful for checking. `GpuGraph` runs it on WebGPU. Feeds are keyed by the model's input names;
+`g.outputs` lists its output names. A tensor is `{ dtype, dims, data }`:
 `"f32"` with a `Float32Array`, `"i64"` with a `Float64Array` (integers, exact to 2^53) or `"bool"` with a
 `Uint8Array`. On either executor, `run(feeds, names)` returns the values named instead of the declared outputs, and
-`g.append(nodes)` adds nodes after the model's own, in the parsed form `{ op, inputs, outputs, attrs }`.
-Indra Tiny appends Softmax and ReduceMax to its text recognizer, so a run reads back one probability
-per frame where the model's output has 1,698 logits.
+`g.append(nodes)` adds nodes after the model's own. Use it to shrink an output before it is read back, for
+example to get the best class and not every logit:
+
+```js
+g.append([{ op: "ArgMax", inputs: ["logits"], outputs: ["best"], attrs: { axis: -1, keepdims: 0 } }]);   // names of values; ONNX attributes
+const { best } = await r.run(feeds, ["best"]);
+```
+
+A value that one run makes and a later run reads, such as a decoder's KV cache, can stay on the GPU:
+
+```js
+let cache = { dtype: "f32", dims: [1, 8, 0, 64], data: new Float32Array(0) };    // empty at first
+for (const id of ids) {
+  const tok = { dtype: "i64", dims: [1, 1], data: Float64Array.of(id) };
+  const out = await r.run({ tok, past: cache }, ["logits"], { hold: ["present"] });
+  r.free(cache);                 // the cache this step read (no effect on a CPU tensor)
+  cache = out.present;           // a GPU tensor: feed it, or read it with await r.down(cache)
+}
+r.free(cache);
+```
+
+`hold` names values to return as GPU tensors, whether or not the second argument lists them (integer values
+come back as ordinary CPU tensors). A held tensor belongs to the caller: runs read it and never change or release it, and its
+memory is in use until `free`. To feed it to another model, build both on
+one `Gpu` (exported by `gpu.js`): `const gpu = new Gpu(device)`, then `new GpuGraph(gpu, g)` for each. Feeding a freed
+tensor raises.
 
 Models from opset 11 up load. The ops are Abs, Add, And, ArgMax, AveragePool, BatchNormalization,
 Cast, Ceil, Clip, Concat, Constant, ConstantOfShape, Conv, Cos, DepthToSpace, DequantizeLinear, Div, Equal,
@@ -96,15 +122,15 @@ rounding, or linear with half_pixel coordinates over the last two axes of a 4-D 
 implement (`auto_pad`, pooling dilations, the other Resize modes) fails when the op runs, on both
 executors.
 
-On the GPU, the forms of an op that have no kernel run on the CPU, their GPU inputs read back first:
+Every tensor on the device, bool included, is float32, so an int8 or int4 weight takes 4 or 8 times its file
+size there. Weights are uploaded on first use and stay on the device.
+
+On the GPU, the forms of an op that have no shader run on the CPU, their GPU inputs read back first:
 integer inputs, Gemm with `alpha`, `beta` or `transA`, Slice with a negative step, reduction axes that
-are not contiguous, ArgMax with `select_last_index`. After a run, `r.stats` counts `cpuOps`, `reads`
-and `dispatches`. Float and bool feeds are uploaded when a run starts (`{ uploadFeeds: false }` in the
-constructor leaves them on the CPU until an op uploads them, which saves a round trip for an input that
-only integer or shape arithmetic reads), weights on first use, where they stay. Every tensor on the
-device, bool included, is float32, so an int8 or int4 weight takes 4 or 8 times its file size there.
-A model with a tensor over 128 MiB needs `maxStorageBufferBindingSize` and `maxBufferSize` raised
-from WebGPU's defaults: request the adapter's own limits in `requestDevice`.
+are not contiguous, ArgMax with `select_last_index`. Float and bool feeds are uploaded when a run starts. With `{ uploadFeeds: false }` in the
+constructor they wait on the CPU until an op needs them, which saves a round trip for an input that only shape
+arithmetic reads. After a run, `r.stats` counts `cpuOps`, `reads` (GPU tensors read back mid-run), `dispatches`
+and `inPlace` (ops that wrote over their input to save memory).
 
 ## Using it in a page
 
@@ -164,7 +190,7 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js` and
-`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 317 cases, about 30 s on a
+`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 359 cases, about 30 s on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -195,16 +221,19 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   the worst errors are 4.2e-6 (LPIPS), 2.0e-6 (discriminator) and 3.2e-7 (U-Net). Per-kernel timings at a 64-to-256 image upsampler's shapes project to 215 ms
   per training step at batch 16 for a ~1M-parameter network (forward, backward and loss); a projection, not a
   measured run.
-- **ONNX** (109 cases): every op in `onnx/graph.js`'s `OPS`, each in a one-node graph that
+- **ONNX** (151 cases): every op in `onnx/graph.js`'s `OPS`, each in a one-node graph that
   `tests/onnx_build.js` encodes in memory, or in a short chain: weights folded at load (DequantizeLinear
   per tensor, per axis and int4 blocked; float16 through Cast), integer shape arithmetic around a GPU
   tensor, an MLP block. The cases follow the paths the kernels take: short and long rows, the pointwise
   and the direct convolution, grouped, depthwise and 1-D convolution, broadcast strides. The GPU
   executor's outputs must match the CPU executor's to 1e-4 of the largest value, bool and integer outputs
   exactly, and each case fixes how many of its ops may run on the CPU, so a kernel cannot pass by being
-  skipped; one case runs with `uploadFeeds: false`. Four cases check that both executors refuse
+  skipped; one case runs with `uploadFeeds: false`. The in-place cases
+  also fix how many ops write over their input, 0 where a later reader, a view or a wanted output forbids it.
+  Nine checks run a graph several times with held tensors, against the CPU executor, on a device that counts
+  its live bytes: 50 steps leave no more than 5 did. Four cases check that both executors refuse
   attributes they do not implement. `check_onnx_ort.mjs` holds the CPU executor to onnxruntime-node on
-  the 105 cases that compute an output, at the same tolerance (the worst is 4.9e-7) and fails if an op in `OPS` has no case.
+  the 138 cases that compute an output, at the same tolerance (the worst is 5.0e-7) and fails if an op in `OPS` has no case.
 - **Retrieval** (5 cases): kNN in f32 and as a self-excluding graph, multi-pass top-k, a three-level scan
   and the radix sort, against exact references.
 

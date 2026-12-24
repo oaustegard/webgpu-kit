@@ -439,7 +439,9 @@ export const OPS = {
     return [gatherStrided(x, p.od, p.base, p.st)];
   },
   Concat: (n, xs) => {
-    xs = xs.filter((x) => x && size(x.dims) > 0 || (x && x.dims.length && xs.length === 1));
+    // zero-length inputs add nothing, but when all are, the output still has their shape
+    const some = xs.filter((x) => x && size(x.dims) > 0);
+    xs = some.length ? some : xs.filter((x) => x);
     const r = xs[0].dims.length, a = axisOf(n.attrs.axis, r);
     const od = xs[0].dims.slice();
     od[a] = xs.reduce((s, x) => s + x.dims[a], 0);
