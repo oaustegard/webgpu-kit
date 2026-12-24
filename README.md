@@ -71,7 +71,7 @@ import { Graph } from "./webgpu-kit/onnx/graph.js";
 import { GpuGraph } from "./webgpu-kit/onnx/gpu.js";
 
 const adapter = await navigator.gpu.requestAdapter();
-const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;           // the defaults stop at 128 MiB a tensor
+const { maxStorageBufferBindingSize, maxBufferSize } = adapter.limits;           // WebGPU's defaults stop at 128 MiB a tensor
 const device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize, maxBufferSize } });
 const g = Graph.fromBytes(new Uint8Array(await (await fetch("model.onnx")).arrayBuffer()));
 const r = new GpuGraph(device, g);
@@ -81,7 +81,7 @@ const out = await r.run({ x: { dtype: "f32", dims: [1, 3, 224, 224], data } }); 
 
 `Graph` parses the file and can run it on the CPU: `g.run(feeds)` returns the same outputs, synchronously and
 slowly, which is useful for checking. `GpuGraph` runs it on WebGPU. Feeds are keyed by the model's input names;
-`g.outputs` lists its output names. A tensor is `{ dtype, dims, data }`:
+`g.inputs` lists the inputs and `g.outputs` the output names. A tensor is `{ dtype, dims, data }`:
 `"f32"` with a `Float32Array`, `"i64"` with a `Float64Array` (integers, exact to 2^53) or `"bool"` with a
 `Uint8Array`. On either executor, `run(feeds, names)` returns the values named instead of the declared outputs, and
 `g.append(nodes)` adds nodes after the model's own. Use it to shrink an output before it is read back, for
@@ -92,7 +92,8 @@ g.append([{ op: "ArgMax", inputs: ["logits"], outputs: ["best"], attrs: { axis: 
 const { best } = await r.run(feeds, ["best"]);
 ```
 
-A value that one run makes and a later run reads, such as a decoder's KV cache, can stay on the GPU:
+A value that one run makes and a later run reads, such as a decoder's KV cache, can stay on the GPU. In this example
+the model has inputs `tok` and `past` and outputs `logits` and `present`:
 
 ```js
 let cache = { dtype: "f32", dims: [1, 8, 0, 64], data: new Float32Array(0) };    // empty at first
@@ -125,7 +126,7 @@ executors.
 Every tensor on the device, bool included, is float32, so an int8 or int4 weight takes 4 or 8 times its file
 size there. Weights are uploaded on first use and stay on the device.
 
-On the GPU, the forms of an op that have no shader run on the CPU, their GPU inputs read back first:
+Some cases of an op have no shader and run on the CPU, which reads their inputs back from the GPU:
 integer inputs, Gemm with `alpha`, `beta` or `transA`, Slice with a negative step, reduction axes that
 are not contiguous, ArgMax with `select_last_index`. Float and bool feeds are uploaded when a run starts. With `{ uploadFeeds: false }` in the
 constructor they wait on the CPU until an op needs them, which saves a round trip for an input that only shape
