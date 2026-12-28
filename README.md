@@ -31,7 +31,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 61 ops |
 | `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers kept in a pool for reuse across runs, up to `POOL_LIMIT` (32 MB). `new GpuGraph(device, graph)` takes a `GPUDevice` or a `Gpu`, the wrapper that owns the pipelines and the pool; `new Gpu(device, { poolLimit })` sets another limit |
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `SCAN` + `planScan` (exclusive prefix sum), `radixWGSL` + `planSort` (LSD radix sort, needs 17 KB of workgroup memory) |
-| `image.js` | `ImageOps`: geometry on 8-bit grayscale images in OpenCV 5's arithmetic. `areaDown` (INTER_AREA downscale), `warp` (bilinear affine warp), and `warpRowSums`, the row sums of one image under many warps in one dispatch, which is what a deskew search scores each angle by. Images stay on the GPU between calls; `read` brings one back |
+| `image.js` | `ImageOps`, for straightening and resizing 8-bit grayscale images: `areaDown` (area-average downscale), `warp` (rotate, shear or shift, bilinear) and `warpRowSums` (the row sums of one image under many warps, in one dispatch). See [Straightening a page](#straightening-a-page) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
@@ -133,6 +133,42 @@ are not contiguous, ArgMax with `select_last_index`. Float and bool feeds are up
 constructor they wait on the CPU until an op needs them, which saves a round trip for an input that only shape
 arithmetic reads. After a run, `r.stats` counts `cpuOps`, `reads` (GPU tensors read back mid-run), `dispatches`
 and `inPlace` (ops that wrote over their input to save memory).
+
+## Straightening a page
+
+A scanned page's skew can be found by turning it through many angles and keeping the one where the row sums vary most
+from row to row, because straight text lines alternate with white gaps. `ImageOps.warpRowSums` computes those sums for all
+the angles at once; choosing the angles and scoring them is the caller's code.
+
+```js
+import { ImageOps, inverseAffine } from "./webgpu-kit/image.js";
+
+const ops = new ImageOps(device);
+const page = ops.load({ w, h, data });                    // data: Uint8Array of w * h gray values, row by row
+const small = ops.areaDown(page, w >> 2, h >> 2);
+const rotation = (im, deg) => {                           // about the centre, as cv2.getRotationMatrix2D
+  const c = Math.cos(deg * Math.PI / 180), s = Math.sin(deg * Math.PI / 180), cx = im.w / 2, cy = im.h / 2;
+  return inverseAffine([c, s, (1 - c) * cx - s * cy, -s, c, s * cx + (1 - c) * cy]);
+};
+const angles = [-2, -1, 0, 1, 2];
+const rows = await ops.warpRowSums(small, angles.map((a) => rotation(small, a)), { invert: true });
+const score = angles.map((_, k) => {                      // rows: Uint32Array, small.h sums per angle
+  let t = 0;
+  for (let y = 1; y < small.h; y++) t += (rows[k * small.h + y] - rows[k * small.h + y - 1]) ** 2;
+  return t;
+});
+const best = angles[score.indexOf(Math.max(...score))];
+const turned = ops.warp(page, rotation(page, best), { border: "replicate" });
+const { data: straight } = await ops.read(turned);        // Uint8Array, same size as the page
+ops.free(page, small, turned);
+```
+
+A matrix `[a, b, c, d, e, f]` maps an output pixel (x, y) to the input point (a x + b y + c, d x + e y + f);
+`inverseAffine` makes one from a matrix that maps input to output. `border` is the gray value read outside the image
+(0 by default) or `"replicate"`, which repeats the edge pixels. `invert: true` reads 255 minus each pixel, so dark ink counts
+and white paper does not. `load`, `areaDown` and `warp` return images that stay on the GPU until `free`; `areaDown` and `warp`
+only record work, and `read` or `warpRowSums` submits it. The arithmetic follows OpenCV 5's `INTER_AREA` resize and
+8-bit bilinear `warpAffine`, in float32.
 
 ## Using it in a page
 
@@ -239,9 +275,9 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
 - **Retrieval** (5 cases): kNN in f32 and as a self-excluding graph, multi-pass top-k, a three-level scan
   and the radix sort, against exact references.
 - **Image** (15 cases, `tests/image_ops.js`): downscales at fractional and integer ratios, warps with each border
-  mode, and row sums at several angles, against a float32 JS reference. A GPU may fuse a multiply and an add, so a
-  warped pixel may be off by one gray level; a case fails if any is off by more, or more than 1 in 1,000 is off at
-  all. SwiftShader matches every pixel. On an NVIDIA T4, rotating a 900x963 page by 30 degrees changed 25 pixels by one level.
+  mode, and row sums at several angles, against a JS version of the same float32 arithmetic. A GPU may fuse a multiply and
+  an add, so up to 1 pixel in 1,000 may be off, each by one gray level; row sums must agree to 1e-4 of the largest.
+  SwiftShader matches every pixel.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in
