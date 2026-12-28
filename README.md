@@ -31,6 +31,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 61 ops |
 | `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers kept in a pool for reuse across runs, up to `POOL_LIMIT` (32 MB). `new GpuGraph(device, graph)` takes a `GPUDevice` or a `Gpu`, the wrapper that owns the pipelines and the pool; `new Gpu(device, { poolLimit })` sets another limit |
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `SCAN` + `planScan` (exclusive prefix sum), `radixWGSL` + `planSort` (LSD radix sort, needs 17 KB of workgroup memory) |
+| `image.js` | `ImageOps`: geometry on 8-bit grayscale images in OpenCV 5's arithmetic. `areaDown` (INTER_AREA downscale), `warp` (bilinear affine warp), and `warpRowSums`, the row sums of one image under many warps in one dispatch, which is what a deskew search scores each angle by. Images stay on the GPU between calls; `read` brings one back |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
@@ -190,8 +191,8 @@ npm test                                       # parity cases, the onnxruntime c
 node tests/check_ops.mjs attn                  # only the cases whose name contains "attn"
 ```
 
-`tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js` and
-`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 359 cases, about 30 s on a
+`tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
+`tests/image_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 374 cases, about 30 s on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -237,6 +238,10 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   the 138 cases that compute an output, at the same tolerance (the worst is 5.0e-7) and fails if an op in `OPS` has no case.
 - **Retrieval** (5 cases): kNN in f32 and as a self-excluding graph, multi-pass top-k, a three-level scan
   and the radix sort, against exact references.
+- **Image** (15 cases, `tests/image_ops.js`): downscales at fractional and integer ratios, warps with each border
+  mode, and row sums at several angles, against a float32 JS reference. A GPU may fuse a multiply and an add, so a
+  warped pixel may be off by one gray level; a case fails if any is off by more, or more than 1 in 1,000 is off at
+  all. SwiftShader matches every pixel. On an NVIDIA T4, rotating a 900x963 page by 30 degrees changed 25 pixels by one level.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in
@@ -254,7 +259,7 @@ cover a new engine. The weights download once into a cache (`EXPERIMENTS_AB_CACH
 
 In oaustegard/experiments, the 2026 experiments repo, six engines vendor a release in their
 `web/webgpu-kit/`: eg2-wgsl-engine, ettin-native, browser-decider, adapter-library, moederncolbert-bench and
-lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
+lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models, and `image.js` to straighten the page. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
 
 ## Versions
 
