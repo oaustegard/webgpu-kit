@@ -34,6 +34,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `audio.js` | an audio front end: `factorFFT` and `stftWGSL` (a mixed-radix decimation-in-time FFT, radices 2, 3, 4, 5 and 7, two real frames packed into one complex transform), `melWGSL` and `melScaleWGSL` (a triangular mel filterbank with the log and Whisper's clamp), `melFilterbank` / `hann` / `reflectPad` / `fftTwiddles` for their tables, and `LogMel`, the planner that runs the three. See [An audio front end](#an-audio-front-end) |
 | `image.js` | `ImageOps`, for straightening and resizing 8-bit grayscale images: `areaDown` (area-average downscale), `warp` (rotate, shear or shift, bilinear) and `warpRowSums` (the row sums of one image under many warps, in one dispatch). See [Straightening a page](#straightening-a-page) |
 | `wave.js` | `RoomEngine`, sound in a box-shaped room: the 3D wave equation in time steps, for a batch of rooms that differ in size and wall absorption. `run` returns impulse responses, `spectrum` only their spectra; `layout`, `room`, `minRate` and `dftBasis` build its inputs, and `reference` is the same scheme on the CPU. See [Sound in a room](#sound-in-a-room) |
+| `columnar.js` | analytics over table columns: `encodeWGSL` (Arrow value and validity buffers of any fixed-width type to u32 codes that sort as the values do), `binWGSL` (codes to histogram bins), `filterWGSL`, `crossCountWGSL` (up to 16 histograms in one pass), and `CrossFilter`, which owns their buffers. See [Crossfiltering a table](#crossfiltering-a-table) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
@@ -171,6 +172,35 @@ A matrix `[a, b, c, d, e, f]` maps an output pixel (x, y) to the input point (a 
 and white paper does not. `load`, `areaDown` and `warp` return images that stay on the GPU until `free`; `areaDown` and `warp`
 only record work, and `read` or `warpRowSums` submits it. The arithmetic follows OpenCV 5's `INTER_AREA` resize and
 8-bit bilinear `warpAffine`, in float32.
+
+## Crossfiltering a table
+
+A crossfilter keeps one histogram per column and lets a filter on any of them recount the others: each histogram
+counts the rows that pass every *other* column's filter. `CrossFilter` holds the rows on the GPU and reads back only
+the counts.
+
+```js
+import { CrossFilter, codeOf, codeShift } from "./webgpu-kit/columnar.js";
+
+const cf = await CrossFilter.create(device, { rows, slots: 8, bins: 64 });     // up to 32 columns, 256 bins each
+const fare = { type: "f64" }, when = { type: "i64", base: min, shift: codeShift(min, max) };   // BigInt min and max
+await cf.define(0, { ...fare, edges: [5, 10, 20, 50].map((v) => codeOf("f64", v)) });
+await cf.define(1, { ...when, edges: days.map((v) => codeOf("i64", v, when)) });
+cf.chunks.forEach(({ start, n }, c) => {                       // rows in chunks of 4,194,304
+  cf.load(0, c, fares.subarray(start, start + n));             // a Float64Array
+  cf.load(1, c, times.subarray(start, start + n), validity);   // Arrow validity bits for this chunk, or nothing
+});
+cf.setRange(0, codeOf("f64", 10), codeOf("f64", 20));          // 10 <= fare < 20
+const { selected, counts } = await cf.count();                 // counts[slot * 64 + bin]; nulls are in bin 63
+```
+
+Values go up as Arrow stores them (bool bits, 8- to 64-bit integers, f32, f64) and shaders turn each into a u32 that
+sorts the same way, because WGSL has no 64-bit types. An f64 keeps the 24 bits of an f32, rounded down, and an integer
+column wider than 32 bits drops low bits. Filters still select exactly the rows the original comparison would if the
+bound is one of the values that survive: `snap()` returns the nearest one at or below yours. Dictionary codes need no
+`base`; with edges 1, 2, ..., k they fall in bins 0 to k, the last one holding every code from k up. `setBins` filters
+by bins, and `define(..., { codes: false })` then saves the 4 bytes a row of the codes. `CrossFilter.bytes()` gives the
+memory. A step costs one pass over the changed column and one over the bins, whatever the filter.
 
 ## An audio front end
 
@@ -342,8 +372,8 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
-`tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js`, `tests/wave_ops.js` and
-`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 399 cases, under a minute on a
+`tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js`, `tests/wave_ops.js`, `tests/columnar_ops.js` and
+`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 417 cases, under a minute on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -418,6 +448,9 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   against the float64 scheme, at two workgroup sizes; spectra against a float64 Fourier sum of those; the ten lowest resonances of a nearly rigid
   box against the scheme's dispersion relation (0.06% off at worst, and 0.5% from a continuous box); a uniform pressure in a rigid room, which has to stay as it is; and
   the inputs that must be refused.
+- **Columnar** (18 cases, `tests/columnar_ops.js`): the codes of every value type, with and without validity bits and with
+  NaN, infinities, signed zeros and the extremes of each integer, against a JS version; and whole crossfilters, with
+  random filters set, moved and cleared across several chunks, against counts made row by row. All must match exactly.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in
@@ -435,7 +468,7 @@ cover a new engine. The weights download once into a cache (`EXPERIMENTS_AB_CACH
 
 In oaustegard/experiments, the 2026 experiments repo, six engines vendor a release in their
 `web/webgpu-kit/`: eg2-wgsl-engine, ettin-native, browser-decider, adapter-library, moederncolbert-bench and
-lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models, and `image.js` to straighten the page. room-acoustics vendors `wave.js`. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
+lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models, and `image.js` to straighten the page. room-acoustics vendors `wave.js`, and webgpu-crossfilter vendors `columnar.js`. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
 
 ## Versions
 

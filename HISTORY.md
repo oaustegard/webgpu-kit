@@ -4,6 +4,13 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.13.0 (2026-12-29)
+
+`columnar.js`, for charts over tables of millions of rows. `encodeWGSL` turns an Arrow column of any fixed-width type into u32
+codes that sort as the values do, `binWGSL` sorts the codes into histogram bins, and `CrossFilter` keeps up to 32 linked
+histograms, each counting the rows that pass every other column's filter. Written for oaustegard/experiments `webgpu-crossfilter`. 18
+parity cases, all exact. No existing module changed, so an engine that vendors v0.12.0 has nothing to retest.
+
 ### v0.12.0 (2026-12-29)
 
 Minor release. Adds `wave.js`, a room-acoustics solver: the 3D wave equation on a grid, for a batch of box-shaped rooms, with the spectra
