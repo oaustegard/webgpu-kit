@@ -194,6 +194,16 @@ filterbank to the other conventions; `window` takes a window of your own in plac
 `front.dispatches()` hands back the three `[pipeline, bindGroup, workgroups]` entries, for a caller that
 wants timestamps around each step.
 
+If you do time them, check the readings are not a single timestamp bucket. Chrome rounds WebGPU timestamp
+queries to 65.536 µs on Apple GPUs, and a rounded reading is a plausible small number with a stable median, not
+an obvious error: divide by 65.536 µs and distrust a bucket count under about 5. On a Mac (Chrome 159, apple
+metal-3) a 30 s chunk at 80 mels puts all three passes inside one bucket and says nothing; 300 s of audio
+(30,000 frames) reads STFT 0.590 ms, filterbank 0.393 ms, log and scale 0.066 ms - 9, 6 and 1 buckets, 1.049 ms
+of GPU time, 35 ns a frame, and the front end is FFT-bound about 1.5 to 1. At 128 mels the STFT is unchanged to
+the nanosecond while the filterbank costs one bucket more for 60% more arithmetic, so that pass is bound by
+re-reading the spectrum rather than by its matrix multiply, and more mels are nearly free. The wall clock around
+`submit` and `onSubmittedWorkDone` runs ~25% over the sum of the passes and is not compute.
+
 The pieces are also usable on their own. `stftWGSL({ nFft, hop })` is the framing, the window and the
 transform in one kernel: one workgroup per *pair* of frames, which it packs into the real and imaginary
 parts of one complex transform and separates afterwards by conjugate symmetry, so a real STFT costs half
