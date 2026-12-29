@@ -4,6 +4,48 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.11.0 (unreleased)
+
+Minor release. Adds `audio.js`, a GPU audio front end: a mixed-radix FFT, an STFT over it and a log-mel
+filterbank, enough to turn 16 kHz PCM into a speech model's input without the CPU touching a sample
+after the upload. Nothing in the kit touched audio before. Eight parity cases in `tests/audio_ops.js`,
+plus `tests/check_whisper_mel.mjs`, which is not in CI. No existing output changes; nothing outside the
+new module changed except `vendor.py`'s module list, `package.json` and the README. Not tagged.
+
+- **The FFT** is a decimation-in-time Cooley-Tukey: mixed-radix digit reversal folded into the load,
+  then one stage per factor in workgroup memory, each stage `N / r` butterflies wide, with one twiddle
+  table serving both the stage twiddles and the radix-r DFTs inside them. `factorFFT(n)` takes any
+  length whose prime factors are 2, 3, 5 and 7, preferring radix 4 to two radix-2 stages;
+  `fftShared({ nFft })` is `nFft * 8` bytes, so lengths to 2,048 fit a default device.
+- **`stftWGSL({ nFft, hop })`** is framing, windowing and the transform in one kernel, one workgroup per
+  *pair* of frames: it packs the two real frames as the real and imaginary parts of one complex
+  transform and separates them by conjugate symmetry, so a real STFT costs half the transforms. The
+  padding is the caller's (`reflectPad`), being O(samples) rather than O(samples x frames).
+- **`melWGSL` / `melScaleWGSL`** are the triangular filterbank with the log, one invocation per (mel,
+  frame) over the filter's non-zero span, and Whisper's clamp to 8 decades below the peak then
+  `(v + 4) / 4`. The peak is reduced with an `atomicMax` over an order-preserving u32 encoding of the
+  float, so it costs one extra kernel rather than a readback. `melFilterbank` builds the Slaney bank
+  (and HTK, and unnormalised) on the CPU.
+- **`LogMel`** is the planner: the three pipelines, every buffer, and `dispatches()` for a caller that
+  wants its own pass. Its defaults are Whisper's.
+
+What the cases establish. The eight in `tests/audio_ops.js` compare against a float64 reference in that
+file — a naive DFT, a filterbank built from the mel formulas, and a reflection written from the
+definition rather than from `reflectPad`, so none of the three can agree by sharing code. The FFT is
+checked at 400, 480, 512, 630 and 1,024 points, one per shape of factorisation the generator makes; the
+STFT over 37 frames, an odd count so the last workgroup carries one real frame rather than two; the
+chain at 80 and 128 mels, worst 2.5e-6. That reference is still written from the same formulas as the
+module, so `tests/check_whisper_mel.mjs` holds the chain to `whisper-pack/web/mel.js` in
+oaustegard/experiments instead — float64 JavaScript, documented there as matching
+`WhisperFeatureExtractor`, sharing no code with these kernels — at the real shapes, 30 s and 3,000
+frames: **1.0e-5** relative at 80 mels and **2.8e-5** at 128, on a device with the spec's default
+limits. It needs that checkout, so it is not in CI.
+
+No speed claim. SwiftShader took 540 ms for the 30 s chunk against the CPU reference's 120 ms in the
+same run, which means nothing: SwiftShader is a CPU WebGPU adapter. The CPU figure does line up with
+whisper-pack's own 105-130 ms, so the thing worth measuring — whether a real GPU beats it — needs a
+gpu-bridge run on a Mac and has not been done.
+
 ### v0.10.0 (unreleased)
 
 Minor release. Device-limit negotiation, validation error scopes on the synchronous pipeline paths, an

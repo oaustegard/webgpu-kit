@@ -31,6 +31,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 61 ops |
 | `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers kept in a pool for reuse across runs, up to `POOL_LIMIT` (32 MB). `new GpuGraph(device, graph)` takes a `GPUDevice` or a `Gpu`, the wrapper that owns the pipelines and the pool; `new Gpu(device, { poolLimit })` sets another limit |
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `scanWGSL` + `planScan` (exclusive prefix scan over any monoid; `SCAN` is the u32 prefix sum), `radixWGSL` + `planSort` (LSD radix sort), `histWGSL` + `planHist` (histogram with workgroup staging); and the device limits they need: `knnShared` / `sortLimits` / `requiredLimits` and the rest of [Device limits](#device-limits), `knnWorkgroup`, `planKnnWindows` + `mergeKnn` (a doc matrix larger than one storage binding) |
+| `audio.js` | an audio front end: `factorFFT` and `stftWGSL` (a mixed-radix decimation-in-time FFT, radices 2, 3, 4, 5 and 7, two real frames packed into one complex transform), `melWGSL` and `melScaleWGSL` (a triangular mel filterbank with the log and Whisper's clamp), `melFilterbank` / `hann` / `reflectPad` / `fftTwiddles` for their tables, and `LogMel`, the planner that runs the three. See [An audio front end](#an-audio-front-end) |
 | `image.js` | `ImageOps`, for straightening and resizing 8-bit grayscale images: `areaDown` (area-average downscale), `warp` (rotate, shear or shift, bilinear) and `warpRowSums` (the row sums of one image under many warps, in one dispatch). See [Straightening a page](#straightening-a-page) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
@@ -170,6 +171,39 @@ and white paper does not. `load`, `areaDown` and `warp` return images that stay 
 only record work, and `read` or `warpRowSums` submits it. The arithmetic follows OpenCV 5's `INTER_AREA` resize and
 8-bit bilinear `warpAffine`, in float32.
 
+## An audio front end
+
+16 kHz PCM to the log-mel spectrogram a speech model takes, without the CPU touching a sample after the
+upload. `LogMel` owns the three kernels and every buffer for one set of shapes; the defaults are Whisper's
+(30 s at 16 kHz, a 400-point transform, hop 160, 3,000 frames, the Slaney mel scale, log10, and the clamp to
+8 decades below the peak then `(v + 4) / 4`).
+
+```js
+import { LogMel } from "./webgpu-kit/audio.js";
+
+const front = await LogMel.create(device, { nMels: 80 });   // sr 16000, nFft 400, hop 160, samples 480000
+const mel = await front.run(pcm);                           // Float32Array[80 * 3000], mel-major
+front.destroy();
+```
+
+`run` zero-pads or truncates `pcm` to `samples`, reflects `nFft / 2` samples at each end so frame `t` is
+centred on sample `t * hop`, and returns the frames mel-major, as `WhisperFeatureExtractor` does.
+`scale: false` leaves log10 mel energies with no clamp or shift; `htk: true` and `norm: null` switch the
+filterbank to the other conventions; `window` takes a window of your own in place of the periodic Hann.
+`front.dispatches()` hands back the three `[pipeline, bindGroup, workgroups]` entries, for a caller that
+wants timestamps around each step.
+
+The pieces are also usable on their own. `stftWGSL({ nFft, hop })` is the framing, the window and the
+transform in one kernel: one workgroup per *pair* of frames, which it packs into the real and imaginary
+parts of one complex transform and separates afterwards by conjugate symmetry, so a real STFT costs half
+the transforms. The transform is a decimation-in-time Cooley-Tukey with mixed-radix digit reversal folded
+into the load, then one stage per factor, in workgroup memory: `factorFFT(n)` takes any length whose prime
+factors are 2, 3, 5 and 7 (radix 4 in place of two radix-2 stages where it can), and `fftShared({ nFft })`
+is `nFft * 8` bytes of workgroup memory, so lengths to 2,048 fit a default device and 4,096 needs
+`stftLimits`. `power: false` writes the complex spectrum instead of the power. `melWGSL` is the filterbank
+and the log, one invocation per (mel, frame) over the filter's non-zero span, reducing the largest value
+into one atomic for `melScaleWGSL` to clamp against.
+
 ## Using it in a page
 
 Pages are static files, so the library reaches a page in one of two ways. Both pin a release tag.
@@ -270,7 +304,7 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
-`tests/limits_ops.js`, `tests/image_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 384 cases, about 30 s on a
+`tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 392 cases, about 40 s on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -327,6 +361,16 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   float64 reference's top-11; the sort runs once `requiredLimits(adapter, sortLimits())` is granted;
   `requiredLimits` merges and refuses correctly; and the synchronous pipeline paths in `onnx/gpu.js` and
   `image.js` raise at their next read instead of dropping dispatches silently.
+- **Audio** (8 cases, `tests/audio_ops.js`): the FFT at 400, 480, 512, 630 and 1,024 points — one per shape
+  of factorisation the generator makes, including the radix-2 tail, 3, 5 and 7 — against a naive float64
+  DFT of the same windowed frames; the STFT at Whisper's hop over 37 frames, an odd count so the last
+  workgroup carries one real frame rather than two, with reflection at both ends checked against a padding
+  written from the definition; and the whole chain through `LogMel` at 80 and 128 mels over 100 frames,
+  against a float64 reference built from the mel formulas, worst 2.5e-6. The reference shares no code with
+  the kernels. `node tests/check_whisper_mel.mjs --repo <checkout of oaustegard/experiments>` additionally
+  holds the chain to `whisper-pack/web/mel.js`, a float64 CPU implementation of Whisper's own front end, at
+  the real shapes — 30 s, 3,000 frames: 1.0e-5 relative at 80 mels and 2.8e-5 at 128, on a device with the
+  spec's default limits. That one is not in CI, since it needs the checkout.
 - **Image** (15 cases, `tests/image_ops.js`): downscales at fractional and integer ratios, warps with each border
   mode, and row sums at several angles, against a JS version of the same float32 arithmetic. A GPU may fuse a multiply and
   an add, so up to 1 pixel in 1,000 may be off, each by one gray level; row sums must agree to 1e-4 of the largest.
