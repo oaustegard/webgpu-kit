@@ -1,6 +1,6 @@
 // Per-op parity of the shared WGSL kernels (ops.js), the training kernels (train_ops.js), the retrieval ops
 // (retrieval_ops.js), device-limit negotiation and the validation error scopes (limits_ops.js), the audio
-// front end (audio_ops.js), the room-acoustics solver (wave_ops.js), the columnar ops (columnar_ops.js) and the ONNX executor's kernels (onnx_ops.js), in headless Chromium on
+// front end (audio_ops.js), the room-acoustics solver (wave_ops.js), the columnar ops (columnar_ops.js), the oscillator bank (oscbank_ops.js) and the ONNX executor's kernels (onnx_ops.js), in headless Chromium on
 // SwiftShader WebGPU.
 //
 //   node tests/check_ops.mjs [filter] [--reps N] [--json out.json]      (from the repo root; npm test runs it)
@@ -55,9 +55,10 @@ const out = await page.evaluate(async ([only, reps]) => {
   const { runImageOps } = await import("/tests/image_ops.js");
   const { runWaveOps } = await import("/tests/wave_ops.js");
   const { runColumnarOps } = await import("/tests/columnar_ops.js");
+  const { runOscBankOps } = await import("/tests/oscbank_ops.js");
   const { runOnnxOps } = await import("/tests/onnx_ops.js");
   const info = adapter.info ?? {}, log = (m) => console.log(m);
-  const results = [...await runOps(device, { only, reps, log }), ...await runTrainOps(device, { only, log }), ...await runConvOps(device, { only, log }), ...await runConvNormOps(device, { only, log }), ...await runUnetOps(device, { only, log }), ...await runLpipsOps(device, { only, log }), ...await runMpganOps(device, { only, log }), ...await runRetrievalOps(device, { only, log }), ...await runLimitsOps(device, { adapter, only, log }), ...await runAudioOps(device, { only, log }), ...await runImageOps(device, { only, log }), ...await runWaveOps(device, { only, log }), ...await runColumnarOps(device, { only, log }), ...await runOnnxOps(device, { only, log })];
+  const results = [...await runOps(device, { only, reps, log }), ...await runTrainOps(device, { only, log }), ...await runConvOps(device, { only, log }), ...await runConvNormOps(device, { only, log }), ...await runUnetOps(device, { only, log }), ...await runLpipsOps(device, { only, log }), ...await runMpganOps(device, { only, log }), ...await runRetrievalOps(device, { only, log }), ...await runLimitsOps(device, { adapter, only, log }), ...await runAudioOps(device, { only, log }), ...await runImageOps(device, { only, log }), ...await runWaveOps(device, { only, log }), ...await runColumnarOps(device, { only, log }), ...await runOscBankOps(device, { only, log }), ...await runOnnxOps(device, { only, log })];
   return { device: `${info.vendor} ${info.architecture} ${info.description}`.trim(), results };
 }, [only, reps]);
 await browser.close();

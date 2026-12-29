@@ -4,6 +4,13 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.14.0 (2026-12-29)
+
+`oscbank.js`, additive synthesis for real-time audio. `OscBank` sums thousands of gliding sine partials to stereo, one or more blocks of
+samples per dispatch, with several dispatches in flight. Phase is a 32-bit integer in turns and the sine a polynomial, because WGSL has no
+f64 and promises its own `sin` only to 2^-11. Written for oaustegard/experiments `risset-spiral`. Seven parity cases, the worst 1.8e-6.
+No existing module changed.
+
 ### v0.13.0 (2026-12-29)
 
 `columnar.js`, for charts over tables of millions of rows. `encodeWGSL` turns an Arrow column of any fixed-width type into u32

@@ -35,6 +35,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `image.js` | `ImageOps`, for straightening and resizing 8-bit grayscale images: `areaDown` (area-average downscale), `warp` (rotate, shear or shift, bilinear) and `warpRowSums` (the row sums of one image under many warps, in one dispatch). See [Straightening a page](#straightening-a-page) |
 | `wave.js` | `RoomEngine`, sound in a box-shaped room: the 3D wave equation in time steps, for a batch of rooms that differ in size and wall absorption. `run` returns impulse responses, `spectrum` only their spectra; `layout`, `room`, `minRate` and `dftBasis` build its inputs, and `reference` is the same scheme on the CPU. See [Sound in a room](#sound-in-a-room) |
 | `columnar.js` | analytics over table columns: `encodeWGSL` (Arrow value and validity buffers of any fixed-width type to u32 codes that sort as the values do), `binWGSL` (codes to histogram bins), `filterWGSL`, `crossCountWGSL` (up to 16 histograms in one pass), and `CrossFilter`, which owns their buffers. See [Crossfiltering a table](#crossfiltering-a-table) |
+| `oscbank.js` | additive synthesis: `OscBank` sums thousands of gliding sine partials to stereo audio, a few blocks of samples per dispatch, fast enough to play live. `packPartial` writes one partial and carries its phase, and `reference` is the same sum on the CPU. See [Sine partials to audio](#sine-partials-to-audio) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
@@ -272,6 +273,29 @@ e.destroy();
 - **No WebGPU.** `reference(lay, r, steps)` returns the impulse responses in float64. That room takes about 0.2 s in Node.
 - `room` throws when a size is not a number or `fs` is too low for the scheme to be stable.
 
+## Sine partials to audio
+
+`oscbank.js` adds up sine waves whose pitch and loudness glide. The caller works out where each partial goes, once per block (512 samples
+is 11 ms at 48 kHz), and the GPU computes the samples.
+
+```js
+import { OscBank, packPartial } from "./webgpu-kit/oscbank.js";
+
+const bank = await OscBank.create(device, { block: 512, blocks: 2, maxPartials: 8192 }), { u32, f32, counts } = bank.input();
+for (let b = 0; b < 2; b++) {
+  partials.forEach((p, i) => {                       // f in cycles per sample; gains at the block's start and end, left then right
+    p.phase = packPartial(u32, f32, b * 8192 + i, p.phase, p.f, p.fNext, p.l, p.lNext, p.r, p.rNext, 512); /* then advance p */
+  });
+  counts[b] = partials.length;
+}
+const audio = await bank.render(u32, counts);        // 1,024 frames, left and right interleaved
+```
+
+- **Without steps.** Frequency and gain are straight lines within a block. Start each block with the values the last one ended on.
+- **Playing live.** WebGPU has no audio output: send the samples to an AudioWorklet and keep a few renders queued. Run the bank in a
+  Worker, so the page's own work does not delay it. `inFlight` renders (3 by default) can wait at once.
+- **Above half the sample rate** a partial folds back as a wrong note. Fade it out before that.
+
 ## Using it in a page
 
 Pages are static files, so the library reaches a page in one of two ways. Both pin a release tag.
@@ -372,8 +396,8 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
-`tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js`, `tests/wave_ops.js`, `tests/columnar_ops.js` and
-`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 417 cases, under a minute on a
+`tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js`, `tests/wave_ops.js`, `tests/columnar_ops.js`,
+`tests/oscbank_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 424 cases, under a minute on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -451,6 +475,8 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
 - **Columnar** (18 cases, `tests/columnar_ops.js`): the codes of every value type, with and without validity bits and with
   NaN, infinities, signed zeros and the extremes of each integer, against a JS version; and whole crossfilters, with
   random filters set, moved and cleared across several chunks, against counts made row by row. All must match exactly.
+- **Oscillator bank** (7 cases, `tests/oscbank_ops.js`): up to 5,000 gliding partials over several renders, and 10 minutes into a
+  note, against each partial's phase integrated in float64; blocks with different partial counts; and the inputs that must be refused.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in
@@ -468,7 +494,7 @@ cover a new engine. The weights download once into a cache (`EXPERIMENTS_AB_CACH
 
 In oaustegard/experiments, the 2026 experiments repo, six engines vendor a release in their
 `web/webgpu-kit/`: eg2-wgsl-engine, ettin-native, browser-decider, adapter-library, moederncolbert-bench and
-lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models, and `image.js` to straighten the page. room-acoustics vendors `wave.js`, and webgpu-crossfilter vendors `columnar.js`. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
+lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models, and `image.js` to straighten the page. room-acoustics vendors `wave.js`, webgpu-crossfilter vendors `columnar.js`, and risset-spiral vendors `oscbank.js`. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
 
 ## Versions
 
