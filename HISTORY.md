@@ -4,7 +4,17 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
-### v0.11.0 (unreleased)
+### v0.12.0 (2026-12-29)
+
+Minor release. Adds `wave.js`, a room-acoustics solver: the 3D wave equation on a grid, for a batch of box-shaped rooms, with the spectra
+summed on the GPU. It was written for `room-acoustics/` in oaustegard/experiments, whose page picks a speaker spot from a room's
+dimensions; this is that engine moved in, plus `spectrum`, a pipeline cache and the check of the device's limits. Seven parity cases in
+`tests/wave_ops.js`. No existing file changed except the module lists and the docs.
+
+This is the first tag since v0.9.0, so it also carries v0.10.0 and v0.11.0 below, which were never tagged. `engine_ab.mjs` was not run
+for any of the three: an engine that moves here from an older release has to run it first.
+
+### v0.11.0 (not tagged; in v0.12.0)
 
 Minor release. Adds `audio.js`, a GPU audio front end: a mixed-radix FFT, an STFT over it and a log-mel
 filterbank, enough to turn 16 kHz PCM into a speech model's input without the CPU touching a sample
@@ -46,7 +56,7 @@ same run, which means nothing: SwiftShader is a CPU WebGPU adapter. The CPU figu
 whisper-pack's own 105-130 ms, so the thing worth measuring — whether a real GPU beats it — needs a
 gpu-bridge run on a Mac and has not been done.
 
-### v0.10.0 (unreleased)
+### v0.10.0 (not tagged; in v0.12.0)
 
 Minor release. Device-limit negotiation, validation error scopes on the synchronous pipeline paths, an
 operator-parameterised prefix scan and a histogram kernel, all in `retrieval.js`. Ten new parity cases

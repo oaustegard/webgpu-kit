@@ -1,6 +1,6 @@
 {
   "name": "webgpu-kit",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Shape-specialized WGSL kernels, a small WebGPU runtime for hand-written model engines, and an ONNX graph executor on WebGPU, for the browser",
   "type": "module",
   "private": true,
@@ -12,6 +12,7 @@
     "retrieval.js",
     "audio.js",
     "image.js",
+    "wave.js",
     "train/",
     "onnx/",
     "LICENSE",

@@ -33,6 +33,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `scanWGSL` + `planScan` (exclusive prefix scan over any monoid; `SCAN` is the u32 prefix sum), `radixWGSL` + `planSort` (LSD radix sort), `histWGSL` + `planHist` (histogram with workgroup staging); and the device limits they need: `knnShared` / `sortLimits` / `requiredLimits` and the rest of [Device limits](#device-limits), `knnWorkgroup`, `planKnnWindows` + `mergeKnn` (a doc matrix larger than one storage binding) |
 | `audio.js` | an audio front end: `factorFFT` and `stftWGSL` (a mixed-radix decimation-in-time FFT, radices 2, 3, 4, 5 and 7, two real frames packed into one complex transform), `melWGSL` and `melScaleWGSL` (a triangular mel filterbank with the log and Whisper's clamp), `melFilterbank` / `hann` / `reflectPad` / `fftTwiddles` for their tables, and `LogMel`, the planner that runs the three. See [An audio front end](#an-audio-front-end) |
 | `image.js` | `ImageOps`, for straightening and resizing 8-bit grayscale images: `areaDown` (area-average downscale), `warp` (rotate, shear or shift, bilinear) and `warpRowSums` (the row sums of one image under many warps, in one dispatch). See [Straightening a page](#straightening-a-page) |
+| `wave.js` | `RoomEngine`, sound in a box-shaped room: the 3D wave equation in time steps, for a batch of rooms that differ in size and wall absorption. `run` returns impulse responses, `spectrum` only their spectra; `layout`, `room`, `minRate` and `dftBasis` build its inputs, and `reference` is the same scheme on the CPU. See [Sound in a room](#sound-in-a-room) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
@@ -204,6 +205,33 @@ is `nFft * 8` bytes of workgroup memory, so lengths to 2,048 fit a default devic
 and the log, one invocation per (mel, frame) over the filter's non-zero span, reducing the largest value
 into one atomic for `melScaleWGSL` to clamp against.
 
+## Sound in a room
+
+`wave.js` computes what a microphone would pick up from a short click in a box-shaped room, by stepping the wave equation on a
+grid of air cells. It answers how loud each bass note is at a spot, for speaker placement or for fitting a room's size to a recording.
+
+```js
+import { RoomEngine, dftBasis, layout, minRate, reference, room } from "./webgpu-kit/wave.js";
+
+const L = [4.1, 5.3, 2.5], n = L.map((v) => Math.round(v / 0.18));    // metres, and cells per axis
+const fs = minRate(n, L), steps = Math.round(0.8 * fs), lay = layout(n);
+const r = room(lay, { L, fs, gam: Array(6).fill(0.03),                // absorption (admittance) of the six walls
+  src: [1.2, 0.3, 0.2], rec: [[2, 3.5, 1.1], [3, 3.5, 1.1]] });       // the click, and the microphones
+const e = await RoomEngine.create(device, { dims: lay.dims, code: lay.code, rooms: [r], wg: [16, 4, 4] });
+const freqs = Array.from({ length: 200 }, (_, i) => 20 + 0.7 * i);
+const H = await e.spectrum(dftBasis({ fs, steps, freqs }));           // [microphone][re, im per frequency]
+e.destroy();
+```
+
+- **Cells.** Use about 12 per wavelength of the highest frequency you need: 18 cm for 150 Hz. Halving the cell size costs 16 times the work.
+- **Batches.** The rooms of a batch share the cell counts and `fs` and differ in `L`, `gam`, source and microphones. Take
+  `fs` from `minRate` of the smallest room. A room of 32 m² at 17 cm took 0.79 ms per room in a batch of 256 on a Mac (Apple GPU, Metal 3).
+- **Furniture.** `layout(n, solids)` takes boxes, `{ lo, hi, gam }` with corners as fractions of the room.
+- **Many microphones, one speaker** cost one run. Swapping a speaker and a microphone leaves the response unchanged, so
+  one run with the click at the listener gives the response for a speaker at every spot.
+- **No WebGPU.** `reference(lay, r, steps)` returns the impulse responses in float64. That room takes about 0.2 s in Node.
+- `room` throws when a size is not a number or `fs` is too low for the scheme to be stable.
+
 ## Using it in a page
 
 Pages are static files, so the library reaches a page in one of two ways. Both pin a release tag.
@@ -304,7 +332,8 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
-`tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 392 cases, about 40 s on a
+`tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js`, `tests/wave_ops.js` and
+`tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 399 cases, under a minute on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -375,6 +404,10 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   mode, and row sums at several angles, against a JS version of the same float32 arithmetic. A GPU may fuse a multiply and
   an add, so up to 1 pixel in 1,000 may be off, each by one gray level; row sums must agree to 1e-4 of the largest.
   SwiftShader matches every pixel.
+- **Room acoustics** (7 cases, `tests/wave_ops.js`): impulse responses of two rooms with a solid box and six different walls
+  against the float64 scheme, at two workgroup sizes; spectra against a float64 Fourier sum of those; the ten lowest resonances of a nearly rigid
+  box against the scheme's dispersion relation (0.06% off at worst, and 0.5% from a continuous box); a uniform pressure in a rigid room, which has to stay as it is; and
+  the inputs that must be refused.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in
@@ -392,7 +425,7 @@ cover a new engine. The weights download once into a cache (`EXPERIMENTS_AB_CACH
 
 In oaustegard/experiments, the 2026 experiments repo, six engines vendor a release in their
 `web/webgpu-kit/`: eg2-wgsl-engine, ettin-native, browser-decider, adapter-library, moederncolbert-bench and
-lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models, and `image.js` to straighten the page. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
+lfm-wgsl. indra-tiny vendors `onnx/` to run Datalab's Indra Tiny OCR models, and `image.js` to straighten the page. room-acoustics vendors `wave.js`. In oaustegard/experiment27, every experiment that runs WGSL vendors a release (`CLAUDE.md` there).
 
 ## Versions
 

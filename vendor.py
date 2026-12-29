@@ -34,7 +34,7 @@ from pathlib import Path
 REPO = "oaustegard/webgpu-kit"
 HERE = Path(__file__).resolve().parent
 # The library: every module a page may import. Tests, tooling and docs are not vendored.
-MODULES = ["runtime.js", "kernels.js", "retrieval.js", "audio.js", "image.js", "train/spec.js", "train/kernels.js", "train/nce.js",
+MODULES = ["runtime.js", "kernels.js", "retrieval.js", "audio.js", "image.js", "wave.js", "train/spec.js", "train/kernels.js", "train/nce.js",
            "train/conv.js", "train/convnorm.js", "train/unet.js", "train/lpips.js", "train/mpgan.js", "onnx/onnx.js", "onnx/graph.js", "onnx/gpu.js"]
 EXTRA = ["LICENSE"]
 LOCK = "webgpu-kit.lock.json"
