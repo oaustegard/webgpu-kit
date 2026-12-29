@@ -4,6 +4,42 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.10.0 (unreleased)
+
+Minor release. Device-limit negotiation, validation error scopes on the synchronous pipeline paths, an
+operator-parameterised prefix scan and a histogram kernel, all in `retrieval.js`. Ten new parity cases
+(`tests/retrieval_ops.js`, `tests/limits_ops.js`); 384 of 384 pass on SwiftShader. No existing output
+changes. Not tagged and not released: `engine_ab.mjs` has not been run, and no engine case covers these
+ops (tail.js uses `TOPK`, and the gpu-bridge jobs import `SCAN` and `radixWGSL` at a sha).
+
+- **Device limits.** `knnShared`, `topkShared`, `scanShared`, `sortShared` and `histShared` give each
+  generator's workgroup-memory footprint; `*Limits` wrap them as `requiredLimits` entries, and
+  `requiredLimits(adapter, ...)` merges several, asks for no more than they need, and throws naming both
+  numbers when the adapter cannot grant one. `knnWorkgroup(bytes, { D, K, QB })` picks the largest
+  power-of-two workgroup that fits, and `knnWGSL({ ..., limits })` checks itself where the parameters are
+  still in hand, lowering `WG` instead with `fitWG: true`. `planKnnWindows` and `mergeKnn` cut a doc
+  matrix larger than one storage binding into windows and fold the per-window top-K lists together, which
+  every caller of `knnWGSL` had been reinventing (exact-allpairs in oaustegard/experiments did both of
+  these in page-local code; this is that code moved in, with the parity case it did not have).
+- **Validation error scopes.** `compile` in `retrieval.js` now runs pipeline creation inside
+  `pushErrorScope("validation")` as well as under `createComputePipelineAsync`. The silent path was never
+  there, though: Chromium rejects that promise with the byte counts in the message. It is
+  `Gpu.pipeline` in `onnx/gpu.js` and `ImageOps._dispatch` in `image.js` that call the *synchronous*
+  `createComputePipeline`, get an invalid pipeline back with no exception, and drop every dispatch. Both
+  now stash the scope and raise it at their next asynchronous step (`Gpu.read`, `GpuGraph.run`,
+  `ImageOps._download`), so a refused pipeline is an error rather than a zeroed buffer.
+- **`scanWGSL({ type, identity, combine, decls })`** parameterises the Blelloch scan by a monoid, where
+  `combine` is an expression in `a` and `b` meaning "a, then b". `SCAN` is `scanWGSL()`, the u32 prefix
+  sum, bit-identical in output to before; its *source* is not byte-identical, because the up-sweep and
+  `addOffsets` now apply `op` in the order a non-commutative operator needs, which addition did not care
+  about. `planScan` takes `elemBytes` for an element wider than 4 bytes. The motivating case is composing
+  transition functions along a string, which the `gpu-json` experiment wrote from scratch; its monoid
+  shape (a type, an identity, an `op`) is the interface here.
+- **`histWGSL` / `planHist`.** A histogram with per-workgroup staging (one global atomic per bin per
+  workgroup instead of one per value), `staged: false` for a bin count too large for workgroup memory, and
+  the bin index as a WGSL expression over the value, so a cosine band, a shift of a u32 key or anything
+  else is one parameter rather than a new kernel.
+
 ### v0.7.0 (2026-12-20)
 
 Minor release. Adds `adamw_seg` to `train/unet.js`: AdamW over an index range with its own learning rate,

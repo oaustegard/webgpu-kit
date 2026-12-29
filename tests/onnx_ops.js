@@ -331,6 +331,10 @@ export function meter(device) {
     },
   };
   for (const k of ["createShaderModule", "createComputePipeline", "createBindGroup", "createCommandEncoder"]) m[k] = (d) => device[k](d);
+  // Gpu.pipeline wraps pipeline creation in a validation error scope, so the meter has to pass those on
+  m.pushErrorScope = (f) => device.pushErrorScope(f);
+  m.popErrorScope = () => device.popErrorScope();
+  m.limits = device.limits;
   return m;
 }
 

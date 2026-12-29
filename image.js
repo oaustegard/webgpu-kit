@@ -175,7 +175,11 @@ export class ImageOps {
   _dispatch(code, words8, bufs, groups) {
     let pipe = this.pipes.get(code);
     if (!pipe) {
+      // createComputePipeline is synchronous and does not throw: a pipeline the device refuses comes back
+      // invalid and its dispatches are dropped silently. The scope catches that and _download raises it.
+      this.device.pushErrorScope("validation");
       pipe = this.device.createComputePipeline({ layout: "auto", compute: { module: this.device.createShaderModule({ code }), entryPoint: "main" } });
+      (this.pipeErrs ??= []).push(this.device.popErrorScope());
       this.pipes.set(code, pipe);
     }
     const all = [this._temp(Uint32Array.from(words8), GPUBufferUsage.UNIFORM), ...bufs];
@@ -190,6 +194,10 @@ export class ImageOps {
 
   // Submits what is recorded and copies `bytes` of `buf` back.
   async _download(buf, bytes) {
+    if (this.pipeErrs?.length) {
+      const bad = (await Promise.all(this.pipeErrs.splice(0))).find(Boolean);
+      if (bad) throw new Error(`pipeline: ${bad.message}`);
+    }
     const size = Math.ceil(bytes / 4) * 4;
     const st = this.device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const enc = this.enc ?? this.device.createCommandEncoder();

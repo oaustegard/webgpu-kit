@@ -30,7 +30,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `onnx/onnx.js` | `parseModel`: reads a `.onnx` file (protobuf) into nodes, attributes, initializers, inputs, outputs, opset and metadata; float32, float16, int64, int32, int8, uint8, int4, uint4 and bool tensors; tensors stored as external data are refused |
 | `onnx/graph.js` | `Graph`, the CPU executor and the reference for the GPU one: folds constant subgraphs (weights behind DequantizeLinear or Cast, constant shape arithmetic) at load and runs the rest in file order; `OPS` holds its 61 ops |
 | `onnx/gpu.js` | `GpuGraph`, the WebGPU executor: float ops as WGSL kernels on tensors that stay on the GPU until their last reader, integer and shape arithmetic on the CPU through `graph.js`, intermediate buffers kept in a pool for reuse across runs, up to `POOL_LIMIT` (32 MB). `new GpuGraph(device, graph)` takes a `GPUDevice` or a `Gpu`, the wrapper that owns the pipelines and the pool; `new Gpu(device, { poolLimit })` sets another limit |
-| `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `SCAN` + `planScan` (exclusive prefix sum), `radixWGSL` + `planSort` (LSD radix sort, needs 17 KB of workgroup memory) |
+| `retrieval.js` | device-level retrieval ops with dispatch planners: `knnWGSL` (fused dot + top-K over a doc matrix, f32 or f16 docs, or a self-excluding kNN graph), `TOPK` + `planTopk` (multi-pass top-k over score rows), `scanWGSL` + `planScan` (exclusive prefix scan over any monoid; `SCAN` is the u32 prefix sum), `radixWGSL` + `planSort` (LSD radix sort), `histWGSL` + `planHist` (histogram with workgroup staging); and the device limits they need: `knnShared` / `sortLimits` / `requiredLimits` and the rest of [Device limits](#device-limits), `knnWorkgroup`, `planKnnWindows` + `mergeKnn` (a doc matrix larger than one storage binding) |
 | `image.js` | `ImageOps`, for straightening and resizing 8-bit grayscale images: `areaDown` (area-average downscale), `warp` (rotate, shear or shift, bilinear) and `warpRowSums` (the row sums of one image under many warps, in one dispatch). See [Straightening a page](#straightening-a-page) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
@@ -216,8 +216,50 @@ import { KERNELS, matmul } from "https://cdn.jsdelivr.net/gh/oaustegard/webgpu-k
 Always a tag or a full commit sha, never `@main`: jsDelivr caches a branch for hours, so `@main` can serve
 a stale file, and one page can get two versions of the library across two modules.
 
-Device limits: `retrieval.js`'s radix sort needs 17 KB of workgroup memory, over WebGPU's 16 KB default.
-Request `maxComputeWorkgroupStorageSize` from the adapter (as `tests/check_ops.mjs` does) when you use it.
+## Device limits
+
+WebGPU grants a device the spec's default limits unless `requestDevice` asks for more, and several ops in
+`retrieval.js` need more than the defaults. A pipeline over `maxComputeWorkgroupStorageSize` is refused:
+`createComputePipelineAsync`, which `compile` uses, rejects with the two byte counts in the message, but the
+synchronous `createComputePipeline` returns an **invalid pipeline without throwing** — every dispatch using it
+is dropped, Chromium logs only a console warning, and the output buffer keeps whatever was in it. So ask for
+the limits before you compile:
+
+```js
+import { requiredLimits, knnLimits, sortLimits, knnWGSL, knnWorkgroup } from "./webgpu-kit/retrieval.js";
+
+const adapter = await navigator.gpu.requestAdapter();
+const want = requiredLimits(adapter, knnLimits({ D: 768, K: 11, QB: 4, WG: 128 }), sortLimits());
+const device = await adapter.requestDevice({ requiredLimits: want });   // { maxComputeWorkgroupStorageSize: 24576 }
+```
+
+`requiredLimits` merges several requests, taking each key at the largest value asked for, asks for no more than
+that, and throws naming both numbers when the adapter cannot grant one (`requestDevice` would otherwise reject
+with a bare `OperationError`). What each op needs, in bytes of workgroup memory:
+
+| Op | Limit | Default device |
+|---|---|---|
+| `knnShared({ D, K, QB, WG })` | `QB * D * 4 + 8 * WG * K + 8 * WG` | 36,864 at D 768, K 11, 256 lanes: refused |
+| `sortShared()` | 17,408 (the radix sort's `scatter`) | refused |
+| `topkShared()` | 8,192 | fits |
+| `scanShared({ elemBytes })` | `512 * elemBytes` | fits to 32-byte elements |
+| `histShared({ BINS })` | `BINS * 4`, or 0 with `staged: false` | fits to 4,096 bins |
+
+A caller that cannot choose `D` or `K`, both fixed by the model, chooses the workgroup instead:
+`knnWorkgroup(bytes, { D, K, QB })` is the largest power-of-two workgroup whose footprint fits, and
+`knnWGSL({ ..., limits: device.limits })` checks itself at generation time, with `fitWG: true` to lower `WG`
+rather than throw. 128 lanes and 24,576 bytes is what a 32 KB grant allows at D 768 and K 11.
+
+A doc matrix can also outgrow one storage binding — 55,314 × 768 f32 is 169.9 MB against a 128 MiB default, and
+a Mac grants 4,294,967,292 B, so the windowed path is the one a page is least likely to exercise.
+`planKnnWindows({ n, D, limits })` cuts the corpus into windows that each fit; each window is a dispatch over
+the same queries, and `mergeKnn` folds its lists (whose doc indices are window-local) into the running top-K:
+
+```js
+const plan = planKnnWindows({ n, D, limits: device.limits });
+const acc = mergeKnnInit(nq, K);
+for (const w of plan.windows) mergeKnn(acc, { ...(await runWindow(w.row0, w.rows)), row0: w.row0, nq, K });
+```
 
 ## Checks
 
@@ -228,7 +270,7 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 ```
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
-`tests/image_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 374 cases, about 30 s on a
+`tests/limits_ops.js`, `tests/image_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 384 cases, about 30 s on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -272,8 +314,19 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   its live bytes: 50 steps leave no more than 5 did. Four cases check that both executors refuse
   attributes they do not implement. `check_onnx_ort.mjs` holds the CPU executor to onnxruntime-node on
   the 138 cases that compute an output, at the same tolerance (the worst is 5.0e-7) and fails if an op in `OPS` has no case.
-- **Retrieval** (5 cases): kNN in f32 and as a self-excluding graph, multi-pass top-k, a three-level scan
-  and the radix sort, against exact references.
+- **Retrieval** (10 cases): kNN in f32 and as a self-excluding graph, the same kNN cut into five windows and
+  merged with `mergeKnn` (matching both the one-window run and a float64 reference, index for index),
+  multi-pass top-k, three-level scans under addition, maximum and a non-commutative monoid (composing affine
+  maps over u32 — swapping either `op`'s operands fails this case and leaves the other two passing), the radix
+  sort, and histograms of 1e6 f32 values into 2,000 staged bins and 300,001 u32 keys into 4,096 unstaged ones.
+  Scan, sort and histogram counts are compared exactly.
+- **Device limits** (5 cases, `tests/limits_ops.js`): on a device with the spec's default limits, `knnWGSL` at
+  D 768 / K 11 / 256 lanes and the radix sort's `scatter` are both refused, and the byte counts the device
+  reports agree with `knnShared` and `sortShared`; `knnWGSL`'s own `limits` check raises the same two numbers
+  before compiling; `fitWG` drops to the workgroup `knnWorkgroup` names, which then compiles and returns the
+  float64 reference's top-11; the sort runs once `requiredLimits(adapter, sortLimits())` is granted;
+  `requiredLimits` merges and refuses correctly; and the synchronous pipeline paths in `onnx/gpu.js` and
+  `image.js` raise at their next read instead of dropping dispatches silently.
 - **Image** (15 cases, `tests/image_ops.js`): downscales at fractional and integer ratios, warps with each border
   mode, and row sums at several angles, against a JS version of the same float32 arithmetic. A GPU may fuse a multiply and
   an add, so up to 1 pixel in 1,000 may be off, each by one gray level; row sums must agree to 1e-4 of the largest.

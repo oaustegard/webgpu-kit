@@ -434,15 +434,28 @@ export class Gpu {
     this.enc = null;
     this.pass = null;
     this.dispatches = 0;
+    this.pipeErrs = [];    // pending validation scopes from pipeline(), checked by checkPipelines()
   }
+  // createComputePipeline is synchronous and does not throw: a pipeline over the device's limits comes
+  // back invalid, every dispatch using it is dropped, and the only sign is a console warning. The
+  // validation scope catches that; popErrorScope is async, so the promise waits here and the next
+  // asynchronous step (a read, or GpuGraph.run) raises it rather than returning silently wrong data.
   pipeline(code) {
     let p = this.pipes.get(code);
     if (!p) {
+      this.device.pushErrorScope("validation");
       const m = this.device.createShaderModule({ code });
       p = this.device.createComputePipeline({ layout: "auto", compute: { module: m, entryPoint: "main" } });
+      this.pipeErrs.push(this.device.popErrorScope());
       this.pipes.set(code, p);
     }
     return p;
+  }
+  async checkPipelines() {
+    if (!this.pipeErrs.length) return;
+    const errs = await Promise.all(this.pipeErrs.splice(0));
+    const bad = errs.find(Boolean);
+    if (bad) throw new Error(`pipeline: ${bad.message}`);
   }
   buffer(bytes) {
     bytes = Math.max(16, Math.ceil(bytes / 256) * 256);
@@ -522,6 +535,7 @@ export class Gpu {
   }
   async read(buf, n) {
     this.submit();
+    await this.checkPipelines();
     if (!n) return new Float32Array(0);
     const st = this.device.createBuffer({ size: n * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const enc = this.device.createCommandEncoder();
@@ -919,7 +933,9 @@ export class GpuGraph {
     for (const [k, t] of fed) if (t.freed || t.owner.dead) throw new Error(`feed ${k}: the tensor was freed`);
     for (const [, t] of fed) this.#claim(t);
     try {
-      return await this.#run(g, gpu, v, feeds, [...want].filter((k) => !hold.includes(k)), [...new Set(hold)]);
+      const out = await this.#run(g, gpu, v, feeds, [...want].filter((k) => !hold.includes(k)), [...new Set(hold)]);
+      await gpu.checkPipelines();   // a run that only held tensors read nothing back, so check here too
+      return out;
     } catch (e) {
       // a failed run hands its live intermediates back to the pool, so the finally below frees them
       for (const t of v.values()) if (isG(t)) this.drop(t);
