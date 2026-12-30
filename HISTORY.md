@@ -4,6 +4,14 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.15.0 (2026-12-30)
+
+`conflicts.js`, a debug mode that finds two invocations of a dispatch writing the same storage element. `debugWrites(device)`
+recompiles each compute shader with a shadow word per written element and reports the first conflict of every dispatch with its
+line and both invocations. The idea is VG's error E0203 (github.com/Kaiyao-Ge/vg-api). 18 cases in `tests/conflicts_ops.js`, and
+the whole suite runs under it in CI (`node tests/check_ops.mjs --writes`): no kernel in the kit has a conflict on those cases. `package.json`'s file list also gains `oscbank.js`, missing since v0.14.0.
+No existing module changed, so an engine that vendors an older release has nothing to retest.
+
 ### v0.14.0 (2026-12-29)
 
 `oscbank.js`, additive synthesis for real-time audio. `OscBank` sums thousands of gliding sine partials to stereo, one or more blocks of

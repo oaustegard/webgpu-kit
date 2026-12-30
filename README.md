@@ -36,6 +36,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `wave.js` | `RoomEngine`, sound in a box-shaped room: the 3D wave equation in time steps, for a batch of rooms that differ in size and wall absorption. `run` returns impulse responses, `spectrum` only their spectra; `layout`, `room`, `minRate` and `dftBasis` build its inputs, and `reference` is the same scheme on the CPU. See [Sound in a room](#sound-in-a-room) |
 | `columnar.js` | analytics over table columns: `encodeWGSL` (Arrow value and validity buffers of any fixed-width type to u32 codes that sort as the values do), `binWGSL` (codes to histogram bins), `filterWGSL`, `crossCountWGSL` (up to 16 histograms in one pass), and `CrossFilter`, which owns their buffers. See [Crossfiltering a table](#crossfiltering-a-table) |
 | `oscbank.js` | additive synthesis: `OscBank` sums thousands of gliding sine partials to stereo audio, a few blocks of samples per dispatch, fast enough to play live. `packPartial` writes one partial and carries its phase, and `reference` is the same sum on the CPU. See [Sine partials to audio](#sine-partials-to-audio) |
+| `conflicts.js` | `debugWrites(device)`, a debug mode that reports two invocations of a dispatch writing the same storage element. See [Finding write conflicts](#finding-write-conflicts) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
@@ -387,6 +388,47 @@ const acc = mergeKnnInit(nq, K);
 for (const w of plan.windows) mergeKnn(acc, { ...(await runWindow(w.row0, w.rows)), row0: w.row0, nq, K });
 ```
 
+## Finding write conflicts
+
+When two invocations of one dispatch write the same element of a storage buffer without atomics, WGSL leaves the result
+undefined and WebGPU reports nothing. The output is often right on the GPU the kernel was written on and wrong on another.
+`debugWrites` finds those writes, in any code that uses the device:
+
+```js
+import { debugWrites } from "./webgpu-kit/conflicts.js";
+
+const dbg = debugWrites(device);                 // before the code under test creates its shaders and pipelines
+await runMyKernels(device);                      // anything that compiles, dispatches and submits on `device`
+for (const c of await dbg.conflicts()) console.log(c.message);
+console.log(dbg.unchecked);                      // [{ shader, reason }]: what it could not check
+dbg.restore();                                   // stop; pipelines already built keep their checks until rebuilt
+```
+
+A histogram that adds with `+=` where it needs `atomicAdd`, in a pipeline labelled `hist`, gives the label, the line and the two
+invocations:
+
+```
+hist:4: workgroup (0,0,0) local 1 and workgroup (0,0,0) local 2 both write b[1]
+    b[a[g.x]] += 1u;
+```
+
+`conflicts()` returns one object per dispatch that had a conflict, for the dispatches submitted since the last call. Its `count` is the
+number of conflicting writes in that dispatch, and the rest describes the first one: `shader` (the label, or a number if it
+has none), `binding`, `element`, `invocations` (both writers), `line` and `source` (the statement of the later writer), and `code`
+(the whole shader). In a test, `await dbg.assert()` does the same and throws if there is any conflict.
+
+An empty list covers the inputs that ran and the shaders not in `unchecked`; other inputs can still conflict.
+
+- **What counts:** two invocations writing the same element of an array, even if they write the same value, or different
+  fields of a struct, or different components of a vector. Where that is intended, as with a flag that many invocations set, use `atomicStore`.
+- **What it misses:** reads, so a kernel that reads an element while another invocation writes it goes unreported. In a module that
+  calls `storageBarrier`, two writers in the same workgroup are not reported either, because the barrier may have ordered them.
+- **What it cannot check:** a shader already at the device's `maxStorageBuffersPerShaderStage` or `maxBindGroups`, since the check adds
+  one of each (request a higher limit), and pipelines whose modules or layouts were made before `debugWrites`. These run normally and are
+  listed in `unchecked`. A write through a pointer is listed there too; the shader's other writes are checked.
+- **Cost:** each shader is recompiled to record who wrote each element, and the record is cleared before every dispatch. It takes 4 bytes
+  per element of the arrays a dispatch writes, for the largest dispatch. Outputs do not change. Use it in tests and leave it out of a shipped page.
+
 ## Checks
 
 ```sh
@@ -397,7 +439,7 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
 `tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js`, `tests/wave_ops.js`, `tests/columnar_ops.js`,
-`tests/oscbank_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 424 cases, under a minute on a
+`tests/oscbank_ops.js`, `tests/conflicts_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 442 cases, under a minute on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -477,6 +519,9 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   random filters set, moved and cleared across several chunks, against counts made row by row. All must match exactly.
 - **Oscillator bank** (7 cases, `tests/oscbank_ops.js`): up to 5,000 gliding partials over several renders, and 10 minutes into a
   note, against each partial's phase integrated in float64; blocks with different partial counts; and the inputs that must be refused.
+- **Write conflicts** (18 cases, `tests/conflicts_ops.js`): shaders with a known conflict, which must be reported with the right
+  element and line, and shaders without one, which must not be. `node tests/check_ops.mjs --writes` runs every other case with
+  `debugWrites` on and fails if any kernel has a conflict or could not be checked; CI runs it on every push.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in

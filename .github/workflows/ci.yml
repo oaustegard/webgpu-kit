@@ -29,6 +29,8 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - name: Kernel parity (tests/check_ops.mjs)
         run: node tests/check_ops.mjs --json ops.json
+      - name: No two invocations write one element (the same cases under conflicts.js)
+        run: node tests/check_ops.mjs --writes
       - name: ONNX CPU executor against onnxruntime-node (tests/check_onnx_ort.mjs)
         run: node tests/check_onnx_ort.mjs --json onnx-ort.json
       - name: vendor.py
