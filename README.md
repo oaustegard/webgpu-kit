@@ -433,7 +433,12 @@ An empty list covers the inputs that ran and the shaders not in `unchecked`; oth
 ## What WebKit rejects
 
 Every browser on iOS uses WebKit, whose WGSL compiler refuses some code that Chromium, naga and SwiftShader accept. `webkit.js`
-has two tools, each usable alone. The first reads source, needs no GPU and runs in Node:
+has two tools: `webkitFaults` reads the source, and `replayTrace` asks the device. Each works without the other. Neither has
+run on WebKit as part of this repository's tests.
+
+### Reading the source: `webkitFaults`
+
+It needs no GPU and runs in Node:
 
 ```js
 import { webkitFaults } from "./webgpu-kit/webkit.js";
@@ -441,41 +446,50 @@ import { webkitFaults } from "./webgpu-kit/webkit.js";
 for (const f of webkitFaults(code)) console.log(`${f.rule} line ${f.line}: ${f.text}\n  ${f.fix}`);
 ```
 
-| rule | what it reports | compliant alternative |
-|---|---|---|
-| `texture-let` | a texture or sampler global bound to a `let` | pass the global, directly or as a function parameter |
-| `const-array-size` | a `const` array of more than 2,047 elements | four words per `vec4u`, or several arrays |
-| `barrier-after-return` | a barrier after an early return that depends on `textureDimensions()` of a storage texture | guard the store, or compare against a size passed in a uniform |
+| rule | what it reports | WebKit's message | what WebKit accepts |
+|---|---|---|---|
+| `texture-let` | a texture or sampler global bound to a `let` | `'texture_2d<f32>' cannot be used as the type of a 'let'` | the global passed directly or as a function parameter |
+| `const-array-size` | a `const` array of more than 2,047 elements | `constant array cannot have more than 2047 elements` | four words per `vec4u`, or several arrays |
+| `barrier-after-return` | a barrier after an early return that depends on `textureDimensions()` of a storage texture | `call to 'workgroupBarrier' requires uniform control flow` | a test around the store, or a comparison with a size passed in a uniform |
 
 These are three rejections seen on real devices, not a description of WebKit's compiler: an empty list does not mean a
 shader compiles there. The check reads text, so it can also miss a form of these three, such as a count it cannot evaluate
 or a size that reaches the test through a function's argument or return value.
 
-The second asks the device itself. Record in Chromium everything the page creates, then replay it on an iPhone:
+### Asking the device: `recordDevice` and `replayTrace`
+
+In Chromium, record everything the page creates:
 
 ```js
-import { recordDevice, replayTrace } from "./webgpu-kit/webkit.js";
+import { recordDevice } from "./webgpu-kit/webkit.js";
 
-const rec = recordDevice();              // in Chromium, before the page makes its device objects
+const rec = recordDevice();              // before the page makes its device objects
 await runThePage();
-const trace = rec.trace();               // plain JSON: save it
+const trace = rec.trace();               // plain JSON
 rec.restore();
+```
 
-const r = await replayTrace(device, trace);   // on the iPhone, in any page or in a gpu-bridge job
+Save the trace as a file next to a small page, serve both over HTTPS, and open that page on the iPhone:
+
+```js
+import { replayTrace } from "./webgpu-kit/webkit.js";
+
+const trace = await (await fetch("trace.json")).json();
+const r = await replayTrace(device, trace);
 console.log(r.summary);
 for (const s of r.shaders) for (const m of s.messages ?? []) if (m.type === "error") console.log(s.label, m.line, m.message, m.text);
 for (const p of r.pipelines) if (p.ok === false) console.log(p.label, p.errors);
 ```
+
+`replayTrace` creates each object inside its own error scopes and returns `{ shaders, pipelines, textures, other, summary }`.
+Request its device with the features and limits the page uses (`trace.features`, `trace.limits`). A shader or compressed texture
+that needs a feature the device lacks is not created: its entry has `skipped`, with the reason, and no `ok`.
 
 `recordDevice(scope = globalThis)` wraps the `create*` methods of `scope.GPUDevice.prototype` for shader modules, bind group
 and pipeline layouts, samplers, textures and pipelines; buffers and bind groups are left out. It refers to nothing outside its own
 body, so a test driver can inject it into a page it does not control: `` `globalThis.rec = (${recordDevice})();` `` as a
 Playwright init script. A worker has its own `GPUDevice` and needs its own call. Objects made before the call cannot be replayed,
 and what uses them is reported as an error; so is a pipeline layout built from another pipeline's `getBindGroupLayout`.
-
-`replayTrace` creates each object inside its own error scopes and returns `{ shaders, pipelines, textures, other, summary }`.
-Request its device with the features and limits the page uses (`trace.features`, `trace.limits`); a shader or compressed texture
-that needs an absent feature is marked `skipped`.
 
 ## Checks
 
@@ -571,7 +585,7 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
   element and line, and shaders without one, which must not be. `node tests/check_ops.mjs --writes` runs every other case with
   `debugWrites` on and fails if any kernel has a conflict or could not be checked; CI runs it on every push.
 - **WebKit** (14 cases, `tests/webkit_ops.js` and one in `check_ops.mjs`): each static rule on shaders it must report and on
-  compliant ones it must not, a record on one SwiftShader device and replay on another with a broken shader the replay must
+  accepted ones it must not, a record on one SwiftShader device and replay on another with a broken shader the replay must
   report, and `webkitFaults` over every shader the other cases compile, which must find nothing. No case runs on WebKit.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
