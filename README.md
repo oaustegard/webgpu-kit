@@ -37,6 +37,7 @@ is itself checked against onnxruntime-node. MIT licensed.
 | `columnar.js` | analytics over table columns: `encodeWGSL` (Arrow value and validity buffers of any fixed-width type to u32 codes that sort as the values do), `binWGSL` (codes to histogram bins), `filterWGSL`, `crossCountWGSL` (up to 16 histograms in one pass), and `CrossFilter`, which owns their buffers. See [Crossfiltering a table](#crossfiltering-a-table) |
 | `oscbank.js` | additive synthesis: `OscBank` sums thousands of gliding sine partials to stereo audio, a few blocks of samples per dispatch, fast enough to play live. `packPartial` writes one partial and carries its phase, and `reference` is the same sum on the CPU. See [Sine partials to audio](#sine-partials-to-audio) |
 | `conflicts.js` | `debugWrites(device)`, a debug mode that reports two invocations of a dispatch writing the same storage element. See [Finding write conflicts](#finding-write-conflicts) |
+| `webkit.js` | WGSL and pipelines that WebKit (Safari, every iOS browser) rejects and Chromium accepts: `webkitFaults`, a static check, and `recordDevice` / `replayTrace`, which recreate a page's shaders and pipelines on another device. See [What WebKit rejects](#what-webkit-rejects) |
 
 An engine subclasses `SeqEngine`, sets `this.shaders = { ...KERNELS, ...ownShaders }`, and records
 its forward pass in `_build(bytes)` with the `kernels.js` helpers and `this.step(kind, params, bufs,
@@ -429,6 +430,53 @@ An empty list covers the inputs that ran and the shaders not in `unchecked`; oth
 - **Cost:** each shader is recompiled to record who wrote each element, and the record is cleared before every dispatch. It takes 4 bytes
   per element of the arrays a dispatch writes, for the largest dispatch. Outputs do not change. Use it in tests and leave it out of a shipped page.
 
+## What WebKit rejects
+
+Every browser on iOS uses WebKit, whose WGSL compiler refuses some code that Chromium, naga and SwiftShader accept. `webkit.js`
+has two tools, each usable alone. The first reads source, needs no GPU and runs in Node:
+
+```js
+import { webkitFaults } from "./webgpu-kit/webkit.js";
+
+for (const f of webkitFaults(code)) console.log(`${f.rule} line ${f.line}: ${f.text}\n  ${f.fix}`);
+```
+
+| rule | what it reports | compliant alternative |
+|---|---|---|
+| `texture-let` | a texture or sampler global bound to a `let` | pass the global, directly or as a function parameter |
+| `const-array-size` | a `const` array of more than 2,047 elements | four words per `vec4u`, or several arrays |
+| `barrier-after-return` | a barrier after an early return that depends on `textureDimensions()` of a storage texture | guard the store, or compare against a size passed in a uniform |
+
+These are three rejections seen on real devices, not a description of WebKit's compiler: an empty list does not mean a
+shader compiles there. The check reads text, so it can also miss a form of these three, such as a count it cannot evaluate
+or a size that reaches the test through a function's argument or return value.
+
+The second asks the device itself. Record in Chromium everything the page creates, then replay it on an iPhone:
+
+```js
+import { recordDevice, replayTrace } from "./webgpu-kit/webkit.js";
+
+const rec = recordDevice();              // in Chromium, before the page makes its device objects
+await runThePage();
+const trace = rec.trace();               // plain JSON: save it
+rec.restore();
+
+const r = await replayTrace(device, trace);   // on the iPhone, in any page or in a gpu-bridge job
+console.log(r.summary);
+for (const s of r.shaders) for (const m of s.messages ?? []) if (m.type === "error") console.log(s.label, m.line, m.message, m.text);
+for (const p of r.pipelines) if (p.ok === false) console.log(p.label, p.errors);
+```
+
+`recordDevice(scope = globalThis)` wraps the `create*` methods of `scope.GPUDevice.prototype` for shader modules, bind group
+and pipeline layouts, samplers, textures and pipelines; buffers and bind groups are left out. It refers to nothing outside its own
+body, so a test driver can inject it into a page it does not control: `` `globalThis.rec = (${recordDevice})();` `` as a
+Playwright init script. A worker has its own `GPUDevice` and needs its own call. Objects made before the call cannot be replayed,
+and what uses them is reported as an error; so is a pipeline layout built from another pipeline's `getBindGroupLayout`.
+
+`replayTrace` creates each object inside its own error scopes and returns `{ shaders, pipelines, textures, other, summary }`.
+Request its device with the features and limits the page uses (`trace.features`, `trace.limits`); a shader or compressed texture
+that needs an absent feature is marked `skipped`.
+
 ## Checks
 
 ```sh
@@ -439,7 +487,7 @@ node tests/check_ops.mjs attn                  # only the cases whose name conta
 
 `tests/check_ops.mjs` runs every case in `tests/ops.js`, `tests/train_ops.js`, `tests/retrieval_ops.js`,
 `tests/limits_ops.js`, `tests/audio_ops.js`, `tests/image_ops.js`, `tests/wave_ops.js`, `tests/columnar_ops.js`,
-`tests/oscbank_ops.js`, `tests/conflicts_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 442 cases, under a minute on a
+`tests/oscbank_ops.js`, `tests/conflicts_ops.js`, `tests/webkit_ops.js` and `tests/onnx_ops.js` in headless Chromium on SwiftShader, a CPU WebGPU adapter: 456 cases, under a minute on a
 4-core Linux container, including the conv-net, LPIPS, discriminator and U-Net training cases
 (`tests/conv_ops.js`, `tests/convnorm_ops.js`, `tests/lpips_ops.js`, `tests/mpgan_ops.js`, `tests/unet_ops.js`). `tests/check_onnx_ort.mjs` runs the ONNX cases through the CPU executor and
 onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs both on every push.
@@ -522,6 +570,9 @@ onnxruntime-node 1.31.1 in Node, about 3 s. CI (`.github/workflows/ci.yml`) runs
 - **Write conflicts** (18 cases, `tests/conflicts_ops.js`): shaders with a known conflict, which must be reported with the right
   element and line, and shaders without one, which must not be. `node tests/check_ops.mjs --writes` runs every other case with
   `debugWrites` on and fails if any kernel has a conflict or could not be checked; CI runs it on every push.
+- **WebKit** (14 cases, `tests/webkit_ops.js` and one in `check_ops.mjs`): each static rule on shaders it must report and on
+  compliant ones it must not, a record on one SwiftShader device and replay on another with a broken shader the replay must
+  report, and `webkitFaults` over every shader the other cases compile, which must find nothing. No case runs on WebKit.
 
 A pass on SwiftShader counts as a check; its timings mean nothing. On a real GPU the same cases are timed per op by
 the gpu-bridge job `wgsl-ops` in oaustegard/experiments; the Mac baselines (apple metal-3) are in

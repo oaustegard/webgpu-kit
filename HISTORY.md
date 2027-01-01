@@ -4,6 +4,13 @@ The library grew in `_lib/wgsl/` of [oaustegard/experiments](https://github.com/
 
 ## Releases
 
+### v0.16.0 (2026-12-31)
+
+`webkit.js`, for WGSL and pipelines that WebKit rejects and Chromium accepts. `webkitFaults` reports three known rejections from the
+source: a texture or sampler global bound to a `let`, a `const` array over 2,047 elements, and a barrier after an early return on a
+storage texture's size. `recordDevice` and `replayTrace` record what a page creates and recreate it on another device, such as an
+iPhone. 14 cases, one of them running `webkitFaults` over every shader the suite compiles. No existing module changed.
+
 ### v0.15.0 (2026-12-30)
 
 `conflicts.js`, a debug mode that finds two invocations of a dispatch writing the same storage element. `debugWrites(device)`
